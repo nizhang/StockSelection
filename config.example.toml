@@ -1,0 +1,44 @@
+# Buffett-style stock screen configuration. All thresholds are rules of thumb; tune freely.
+
+[sec]
+# SEC requires "Name email" in the User-Agent. Replace with your real email.
+user_agent = "Ni Zhang your_email@example.com"
+cache_dir = "cache"
+recent_max_age_days = 7          # re-download current/last-year frames after this many days
+
+[universe]
+history_years = 10
+exclude_sic_ranges = [[6000, 6799]]  # finance/insurance/real estate: ROIC framework doesn't fit
+include_sic = []                     # e.g. [3674] = semiconductors only (overrides exclude)
+allowed_exchanges = ["Nasdaq", "NYSE", "NYSE American", "NYSE MKT", "NYSE Arca", "CBOE"]  # drops OTC-only
+
+[quality]                            # Gate 2 — business quality over the last 10 fiscal years
+min_years = 8
+roic_median_min = 0.15
+roic_floor = 0.10
+roic_max_years_below_floor = 2
+roe_median_min = 0.15
+max_debt_to_equity = 1.0             # keeps ROE from being leverage-driven
+gross_margin_median_min = 0.30
+gross_margin_downside_dev_max = 0.04  # RMS of yearly GM declines; rising margin is not penalised
+gross_margin_trend_min = -0.03        # last-3y avg GM vs 10y median (catches slow erosion)
+min_positive_ni_ratio = 0.9
+fcf_conversion_min = 0.8             # sum(FCF) / sum(net income)
+capex_to_ni_max = 0.6                # sum(capex) / sum(net income)
+debt_payback_years_max = 4           # total debt / avg net income (3y)
+share_change_5y_max = 0.02           # diluted shares not growing
+near_miss_max_fails = 1              # also report companies failing only this many checks
+
+[valuation]                          # Gate 5 — price vs intrinsic value
+discount_rate = 0.10
+terminal_growth = 0.025
+growth_cap = 0.12
+dcf_years = 10
+margin_of_safety = 0.30              # BUY-ZONE when market cap <= 70% of intrinsic value
+min_earnings_yield_spread = 0.0      # owner-earnings yield must beat 10y Treasury by this much
+fetch_treasury = true                # from FRED DGS10; falls back to the value below
+treasury_10y = 0.042
+
+[size]
+hunting_min = 3e8                    # small/mid "hunting ground": $0.3B – $10B
+hunting_max = 1e10
