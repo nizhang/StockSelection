@@ -45,6 +45,11 @@ DURATION = {
         ("us-gaap", "WeightedAverageNumberOfSharesOutstandingBasic", "shares"),
     ],
     "buybacks": [("us-gaap", "PaymentsForRepurchaseOfCommonStock", "USD")],
+    # stock-based compensation (cash-flow add-back): a real cost, deducted from owner earnings
+    "sbc": [
+        ("us-gaap", "ShareBasedCompensation", "USD"),
+        ("us-gaap", "AllocatedShareBasedCompensationExpense", "USD"),
+    ],
 }
 
 # Balance-sheet (instant) facts -> frames "CY{year}Q{q}I", matched to fiscal year end
@@ -69,5 +74,11 @@ INSTANT = {
     "cash": [
         ("us-gaap", "CashAndCashEquivalentsAtCarryingValue", "USD"),
         ("us-gaap", "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents", "USD"),
+    ],
+    # current (short-term) investments: added to cash for valuation (net cash), not for ROIC
+    "short_term_investments": [
+        ("us-gaap", "ShortTermInvestments", "USD"),
+        ("us-gaap", "AvailableForSaleSecuritiesDebtSecuritiesCurrent", "USD"),
+        ("us-gaap", "MarketableSecuritiesCurrent", "USD"),
     ],
 }

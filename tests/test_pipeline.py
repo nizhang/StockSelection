@@ -3,6 +3,7 @@ import datetime as dt
 import json
 import types
 
+import numpy as np
 import pandas as pd
 
 from stocksel import valuation as V
@@ -69,6 +70,34 @@ def make_cache(cache):
                 _write(cache, "us-gaap", tag, "USD", f"CY{y}Q{q}I",
                        [{"cik": cik, "entityName": tic + " Inc", "end": str(end), "val": val}])
     (cache / "company_tickers.json").write_text(json.dumps(tickers))
+    # companyfacts (10-Q data): GOOD gets annual + a Q3 year-to-date, the others none
+    for cik, tic, *_ in COMPANIES:
+        from stocksel.quarterly import CACHE_DIR
+        p = cache / CACHE_DIR / f"CIK{cik:010d}.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(companyfacts(YEARS, 1e9, 0.08) if tic == "GOOD" else None))
+
+
+def companyfacts(years, rev0, g, last_ytd_growth=None, fye=(12, 31)):
+    """Minimal SEC companyfacts: annual revenue/NI for `years`, plus Q3 year-to-date
+    facts for the last full year and the year after it (the 'current' 10-Q)."""
+    def fact(start, end, val):
+        return {"start": str(start), "end": str(end), "val": val, "filed": str(end), "form": "10-Q"}
+    rev, ni = [], []
+    for k, y in enumerate(years):
+        end = dt.date(y, *fye)
+        start = dt.date(y - 1, *fye) + dt.timedelta(days=1)
+        r = rev0 * (1 + g) ** k
+        rev.append(fact(start, end, r)); ni.append(fact(start, end, r * 0.2))
+    # Q3 year-to-date (9 months) for every year, plus the current year's 10-Q
+    nxt = rev0 * (1 + g) ** (len(years) - 1) * (1 + (g if last_ytd_growth is None else last_ytd_growth))
+    for k, y in enumerate(years + [years[-1] + 1]):
+        r_year = nxt if k == len(years) else rev0 * (1 + g) ** k
+        start = dt.date(y - 1, *fye) + dt.timedelta(days=1)
+        end = start + dt.timedelta(days=272)
+        rev.append(fact(start, end, r_year * 0.75)); ni.append(fact(start, end, r_year * 0.75 * 0.2))
+    usd = lambda xs: {"units": {"USD": xs}}
+    return {"cik": 0, "facts": {"us-gaap": {"Revenues": usd(rev), "NetIncomeLoss": usd(ni)}}}
 
 
 def test_end_to_end(tmp_path):
@@ -99,10 +128,35 @@ def test_end_to_end(tmp_path):
     c = pd.read_csv(out / "candidates.csv").set_index("ticker")
     assert "BANK" not in c.index and "LOWQ" not in c.index
     assert c.loc["GOOD", "verdict"] == "BUY-ZONE"
+    assert abs(c.loc["GOOD", "rev_ttm_yoy"] - 0.08) < 1e-9 and c.loc["GOOD", "n_red_flags"] == 0
+    assert c.loc["PRICY", "red_flags"] == "无季度数据"
     assert c.loc["PRICY", "verdict"] == "EXPENSIVE"
     assert "外国公司(20-F, China)" in c.loc["ADR", "notes"]
     assert "股数已按拆股调整" in c.loc["GOOD", "notes"]
     assert (out / "summary.md").read_text(encoding="utf-8").count("GOOD") >= 1
+
+    # history.csv: per-year data for candidates, split-adjusted shares
+    h = pd.read_csv(out / "history.csv")
+    good = c.loc["GOOD", "cik"]
+    hg = h[h["cik"] == good].sort_values("year")
+    assert len(hg) == 10 and set(h["cik"]) <= set(c["cik"])
+    assert abs(hg["diluted_shares"].iloc[-1] / hg["diluted_shares"].iloc[0] - 0.99 ** 9) < 1e-6
+
+    # report.html: embedded JSON parses and holds candidates + history
+    html = (out / "report.html").read_text(encoding="utf-8")
+    assert "cdn.plot.ly" in html
+    data = json.loads(html.split("const D = ", 1)[1].split(";\n", 1)[0])
+    assert {r["ticker"] for r in data["candidates"]} == set(c.index)
+    assert len(data["history"][str(good)]) == 10
+    assert data["meta"]["universe"] == len(q)
+
+    # --report-only on an older folder without history.csv / meta.json still works
+    (out / "history.csv").unlink()
+    (out / "meta.json").unlink()
+    from stocksel.report import build_report
+    build_report(out, cfg, log=lambda *a: None)
+    data = json.loads((out / "report.html").read_text(encoding="utf-8").split("const D = ", 1)[1].split(";\n", 1)[0])
+    assert data["history"] == {} and data["meta"]["universe"] == len(q)
 
 
 def test_split_adjust_units():
@@ -129,3 +183,166 @@ def test_gross_margin_downside_only():
     choppy = _gm_downside(pd.Series([.40, .30, .42, .28, .41, .30, .40, .29, .41, .40]))
     assert choppy["gm_down_dev"] > 0.04
     print(nvda, erode, choppy)
+
+
+VCFG = {"discount_rate": 0.10, "terminal_growth": 0.025, "growth_cap": 0.12, "dcf_years": 10,
+        "margin_of_safety": 0.30, "min_earnings_yield_spread": 0.0, "growth_floor": -0.10,
+        "scenario_growth_spread": 0.03, "scenario_rate_spread": 0.01,
+        "bear_max_price_to_value": 1.0, "peak_margin_ratio": 1.25}
+
+
+def _co(g, m_med, m3, rev=1e9):
+    return {"ticker": "X", "revenue": rev, "revenue_cagr": g, "revenue_cagr_5y": g, "oe_cagr": g,
+            "oe_3y_avg": m3 * rev, "oe_margin_median": m_med, "oe_margin_3y": m3,
+            "cash": 0.0, "total_debt": 0.0, "roic_median": 0.3}
+
+
+def _iv(oe, g):
+    return V.intrinsic_value_fade(oe, g, 0.10, V.terminal_for(g, 0.025), 10)
+
+
+def test_scenarios_and_normalisation():
+    co = _co(0.05, 0.10, 0.10)
+    d = V.value(pd.DataFrame([{**co, "market_cap": 0.5 * _iv(1e8, 0.05)}]), VCFG, 0.04).iloc[0]
+    assert d["intrinsic_value_bear"] < d["intrinsic_value"] < d["intrinsic_value_bull"]
+    assert d["verdict"] == "BUY-ZONE" and abs(d["price_to_value"] - 0.5) < 1e-9
+
+
+def test_cyclical_peak():
+    # margin 20% now vs 10% over the cycle: cheap on peak earnings, not on normalised
+    co = _co(0.05, 0.10, 0.20)
+    d = V.value(pd.DataFrame([{**co, "market_cap": 0.6 * _iv(2e8, 0.05)}]), VCFG, 0.04).iloc[0]
+    assert d["oe_base"] == 1e8 and d["price_to_value"] > 0.7
+    assert d["verdict"] == "CYCLICAL-PEAK?" and "利润率处于10年高位" in d["notes"]
+
+
+def test_shrinking_business_is_not_floored():
+    co = _co(-0.05, 0.10, 0.10)
+    d = V.value(pd.DataFrame([{**co, "market_cap": 0.3 * _iv(1e8, -0.05)}]), VCFG, 0.04).iloc[0]
+    assert abs(d["growth_assumed"] + 0.05) < 1e-12 and V.terminal_for(-0.05, 0.025) == 0
+    assert d["verdict"] == "VALUE-TRAP?" and "历史在萎缩" in d["notes"]
+
+
+def test_cheap_but_fragile_is_watch():
+    co = _co(0.05, 0.10, 0.10)
+    cfg = {**VCFG, "bear_max_price_to_value": 0.7}
+    d = V.value(pd.DataFrame([{**co, "market_cap": 0.69 * _iv(1e8, 0.05)}]), cfg, 0.04).iloc[0]
+    assert d["price_to_value_bear"] > 0.7
+    assert d["verdict"] == "WATCH" and "悲观情形不便宜" in d["notes"]
+
+
+def test_ttm_from_ytd():
+    from stocksel import quarterly as Qm
+    # 53-week fiscal year ending ~Feb 1 (retail calendar) still matches within tolerances
+    cf = companyfacts(list(range(2016, 2026)), 1e9, 0.10, last_ytd_growth=0.02, fye=(2, 1))
+    t = Qm.company_ttm(cf)
+    r24 = 1e9 * 1.1 ** 9
+    # TTM = YTD(now) + FY(prev) - YTD(prev) = 0.75*1.02*r + r - 0.75*r
+    assert abs(t["rev_ttm"] - (0.75 * r24 * 1.02 + 0.25 * r24)) < 1
+    # a year earlier: 0.75*r + 0.25*r/1.1  ->  growth slowed from 10% to ~4%
+    assert abs(t["rev_ttm_yoy"] - ((0.75 * 1.02 + 0.25) / (0.75 + 0.25 / 1.1) - 1)) < 1e-9
+    assert t["rev_ttm_yoy"] < 0.05
+    assert t["oe_ttm"] != t["oe_ttm"]  # no D&A and no CFO -> owner earnings unknown, as in the annual data
+
+
+def test_red_flags_downgrade():
+    from stocksel import quarterly as Qm
+    df = pd.DataFrame([
+        {"verdict": "BUY-ZONE", "notes": "", "revenue_cagr_5y": 0.12, "rev_ttm_yoy": 0.048,
+         "oe_ttm_yoy": -0.13, "gm_ttm": 0.55, "gm_median": 0.56, "ttm_end": "2026-10-31"},   # LULU-like
+        {"verdict": "BUY-ZONE", "notes": "", "revenue_cagr_5y": 0.05, "rev_ttm_yoy": 0.06,
+         "oe_ttm_yoy": 0.05, "gm_ttm": 0.40, "gm_median": 0.41, "ttm_end": "2026-10-31"},   # healthy
+        {"verdict": "EXPENSIVE", "notes": "", "revenue_cagr_5y": 0.05, "rev_ttm_yoy": -0.05,
+         "oe_ttm_yoy": 0.0, "gm_ttm": 0.30, "gm_median": 0.40, "ttm_end": "2026-10-31"}])
+    d = Qm.apply_red_flags(df, {})
+    assert list(d["verdict"]) == ["WATCH", "BUY-ZONE", "EXPENSIVE"]
+    assert "营收减速" in d.loc[0, "red_flags"] and "股东盈余TTM下滑" in d.loc[0, "red_flags"]
+    assert "红旗降级" in d.loc[0, "notes"] and d.loc[1, "n_red_flags"] == 0
+    assert "营收TTM下滑" in d.loc[2, "red_flags"] and "毛利率TTM" in d.loc[2, "red_flags"]
+    # fast grower slowing from 38% to 25%: above the 12% growth cap, so no deceleration flag
+    fast = Qm.apply_red_flags(pd.DataFrame([{"verdict": "BUY-ZONE", "notes": "", "revenue_cagr_5y": 0.38,
+                                              "rev_ttm_yoy": 0.25, "ttm_end": "2026-10-31"}]), {})
+    assert fast.loc[0, "verdict"] == "BUY-ZONE" and fast.loc[0, "n_red_flags"] == 0
+
+
+def test_price_levels_and_expected_return():
+    co = _co(0.05, 0.10, 0.10)                    # OE 1e8, 5% growth, no net cash
+    fair = _iv(1e8, 0.05)                         # value at the 10% discount rate
+    rows = []
+    for mult in (0.5, 0.9, 3.0):                  # cheap / near fair / very expensive
+        rows.append({**co, "market_cap": fair * mult, "price": fair * mult / 1e8})  # 1e8 shares
+    d = V.price_levels(V.value(pd.DataFrame(rows), VCFG, 0.05), VCFG, 0.05)
+    r = d.iloc[0]
+    # ladder is ordered and fair value equals the 10%-rate DCF per share
+    assert r["price_buy"] < r["price_fair"] < r["price_trim1"] < r["price_trim2"] < r["price_exit"]
+    assert abs(r["price_fair"] - fair / 1e8) < 1e-6 and abs(r["price_buy"] - 0.7 * fair / 1e8) < 1e-6
+    assert abs(r["exit_return"] - 0.06) < 1e-12 and abs(r["trim_return"] - 0.075) < 1e-12
+    # expected return: price at fair value <-> 10%; cheaper -> higher, dearer -> lower
+    at_fair = V.implied_return(fair, 1e8, 0.05, 0.025)
+    assert abs(at_fair - 0.10) < 1e-6
+    er = d["expected_return"]
+    assert er.iloc[0] > er.iloc[1] > 0.10 > er.iloc[2]
+    assert list(d["price_zone"]) == ["≤买入价", "买入–合理", d["price_zone"].iloc[2]]
+    assert d["price_zone"].iloc[2] in ("减仓②", "≥清仓价")
+    # 3x fair value: downside to bear far exceeds upside to bull
+    assert d["reward_risk"].iloc[2] < 0.5 and d["verdict"].iloc[2] == "EXPENSIVE"
+    assert "风险回报不利" not in d["notes"].iloc[2]   # not noted where it is the norm
+    w = V.price_levels(V.value(pd.DataFrame(rows[2:]), VCFG, 0.05).assign(verdict="WATCH"), VCFG, 0.05)
+    assert "风险回报不利" in w["notes"].iloc[0]
+    assert d["reward_risk"].iloc[0] > 1 and "风险回报不利" not in d["notes"].iloc[0]
+
+
+def test_expected_return_net_cash_above_market_cap():
+    assert V.implied_return(-1.0, 1e8, 0.05, 0.025) == 0.60
+    assert V.implied_return(1e9, -1.0, 0.05, 0.025) != V.implied_return(1e9, -1.0, 0.05, 0.025)  # NaN
+
+
+def test_owner_earnings_deduct_sbc_and_liquid_cash():
+    from stocksel.fundamentals import add_derived
+    from stocksel.concepts import DURATION, INSTANT
+    row = {k: np.nan for k in list(DURATION) + list(INSTANT)}
+    row.update(revenue=1000.0, net_income=100.0, dna=30.0, capex=50.0, cfo=140.0, sbc=20.0,
+               cash=40.0, short_term_investments=60.0, equity=500.0)
+    p = add_derived(pd.DataFrame([row]))
+    assert p["owner_earnings"].iloc[0] == 100 + 30 - 30 - 20      # NI + D&A - min(capex, D&A) - SBC
+    assert p["liquid"].iloc[0] == 100 and p["cash"].iloc[0] == 40  # ROIC still uses plain cash
+    # no SBC reported -> nothing deducted
+    p2 = add_derived(pd.DataFrame([{**row, "sbc": np.nan}]))
+    assert p2["owner_earnings"].iloc[0] == 100
+
+
+def test_net_cash_uses_liquid_and_ttm_growth_caps_base():
+    co = _co(0.12, 0.10, 0.10)
+    d = V.value(pd.DataFrame([{**co, "market_cap": 1e9, "liquid": 3e8, "cash": 1e8, "total_debt": 1e8}]), VCFG, 0.04)
+    assert abs(V.net_cash(d)[0] - 2e8) < 1
+    # LULU-like: 12% history but TTM revenue +1.7% -> base growth follows the TTM
+    d = V.value(pd.DataFrame([{**co, "rev_ttm_yoy": 0.017, "market_cap": 1e9}]), VCFG, 0.04).iloc[0]
+    assert abs(d["growth_assumed"] - 0.017) < 1e-12
+    assert d["growth_bull"] > d["growth_assumed"]                 # bull still sees the 12% history
+
+
+def test_ttm_owner_earnings_deduct_sbc():
+    from stocksel import quarterly as Qm
+    assert Qm._oe({"net_income": 100, "dna": 30, "capex": -50, "cfo": 140, "sbc": 20}) == 80
+    assert Qm._oe({"net_income": np.nan, "dna": np.nan, "capex": 50, "cfo": 140, "sbc": 20}) == 70
+
+
+def test_net_income_scale_fix():
+    from stocksel.fundamentals import fix_scale
+    # ANET-like: 841 (millions, unscaled) vs pretax-tax 845M; LOPE-like: 260,344 (thousands)
+    ni = pd.Series([841.0, 260344.0, 5e8, -2e6, 3e8])
+    ref = pd.Series([8.45e8, 2.58e8, 5.1e8, 4e8, np.nan])
+    fixed, mask = fix_scale(ni, ref)
+    assert fixed.tolist()[:2] == [841e6, 260344e3] and mask.tolist() == [True, True, False, False, False]
+    assert fixed.iloc[3] == -2e6  # a real small loss next to a big pretax figure is not "fixed" (no factor fits)
+
+
+def test_ttm_with_unscaled_annual_fact():
+    from stocksel import quarterly as Qm
+    cf = companyfacts(list(range(2016, 2026)), 1e9, 0.10)
+    # break the last annual revenue fact: drop its scale (like ANET's 10-K net income)
+    rev = cf["facts"]["us-gaap"]["Revenues"]["units"]["USD"]
+    last_annual = [f for f in rev if f["end"].startswith("2025-12")][0]
+    good = Qm.company_ttm(companyfacts(list(range(2016, 2026)), 1e9, 0.10))["rev_ttm"]
+    last_annual["val"] = last_annual["val"] / 1e6
+    assert abs(Qm.company_ttm(cf)["rev_ttm"] - good) < 1

@@ -1,0 +1,194 @@
+"""Recent trend from 10-Q data: trailing-twelve-month (TTM) figures and red flags.
+
+Annual frames only show the last 10-K, which can be up to a year old. For each
+candidate we read SEC companyfacts and build TTM = latest year-to-date (10-Q)
++ prior fiscal year - prior-year year-to-date, then compare with a year earlier.
+"""
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+
+from .concepts import DURATION
+from .sec_client import SecClient
+
+FACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json"
+KEYS = ["revenue", "cost_of_revenue", "gross_profit", "net_income", "cfo", "capex", "dna", "sbc"]
+CACHE_DIR = "companyfacts_v2"   # bump when KEYS change: cached files are trimmed to KEYS
+_TAGS = {(tax, tag) for k in KEYS for tax, tag, _ in DURATION[k]}
+
+DAY = pd.Timedelta(days=1)
+REDFLAG_DEFAULTS = {"enabled": True, "growth_cap": 0.12, "revenue_ttm_yoy_min": 0.0, "growth_gap_max": 0.05,
+                    "oe_ttm_yoy_min": -0.10, "gm_drop_max": 0.03}
+
+
+def _trim(cf: dict) -> dict:
+    """Keep only the concepts we use (full companyfacts can be several MB)."""
+    out = {}
+    for tax, tags in (cf.get("facts") or {}).items():
+        keep = {t: v for t, v in tags.items() if (tax, t) in _TAGS}
+        if keep:
+            out[tax] = keep
+    return {"cik": cf.get("cik"), "facts": out}
+
+
+def _facts(cf: dict, key: str) -> pd.DataFrame:
+    """Duration facts for one key, merged over fallback tags (earlier tag wins per period)."""
+    rows = []
+    for prio, (tax, tag, unit) in enumerate(DURATION[key]):
+        for f in (((cf.get("facts") or {}).get(tax) or {}).get(tag) or {}).get("units", {}).get(unit, []):
+            if f.get("start") and f.get("end") and f.get("val") is not None:
+                rows.append((prio, f["start"], f["end"], float(f["val"]), f.get("filed", "")))
+    if not rows:
+        return pd.DataFrame(columns=["start", "end", "val", "dur"])
+    df = pd.DataFrame(rows, columns=["prio", "start", "end", "val", "filed"])
+    df["start"], df["end"] = pd.to_datetime(df["start"]), pd.to_datetime(df["end"])
+    # same period reported in several filings: keep preferred tag, then latest filing
+    df = (df.sort_values(["prio", "filed"], ascending=[True, False])
+            .drop_duplicates(["start", "end"]))
+    df["dur"] = (df["end"] - df["start"]).dt.days
+    return df[["start", "end", "val", "dur"]].reset_index(drop=True)
+
+
+def _near(f: pd.DataFrame, end, tol_days: int) -> pd.DataFrame:
+    return f[(f["end"] - end).abs() <= pd.Timedelta(days=tol_days)]
+
+
+def ttm_at(f: pd.DataFrame, end) -> float:
+    """TTM value for the period ending at `end` (±3 days)."""
+    here = _near(f, end, 3)
+    if here.empty:
+        return np.nan
+    annual = here[here["dur"].between(350, 380)]
+    if not annual.empty:
+        return float(annual["val"].iloc[0])
+    ytd = here[here["dur"] < 350].sort_values("dur").tail(1)
+    if ytd.empty:
+        return np.nan
+    y, start, d = float(ytd["val"].iloc[0]), ytd["start"].iloc[0], int(ytd["dur"].iloc[0])
+    a_prev = _near(f, start - DAY, 10)
+    a_prev = a_prev[a_prev["dur"].between(350, 380)]
+    y_prev = _near(f, end - pd.Timedelta(days=365), 12)
+    y_prev = y_prev[(y_prev["dur"] - d).abs() <= 20]
+    if a_prev.empty or y_prev.empty:
+        return np.nan
+    a, yp = float(a_prev["val"].iloc[0]), float(y_prev["val"].iloc[0])
+    # a 10-K annual fact tagged without its scale (see fundamentals.fix_scale): the prior-year
+    # year-to-date must be a sensible fraction of that same year's annual figure
+    if a != 0 and abs(a) * 100 < abs(yp):
+        for k in (1e3, 1e6):
+            if 0.15 <= yp / (a * k) <= 1.2:
+                a *= k
+                break
+    return y + a - yp
+
+
+def _latest_end(f: pd.DataFrame):
+    """Most recent period end for which a TTM can be built (checks a few)."""
+    for end in sorted(f["end"].unique(), reverse=True)[:4]:
+        if not np.isnan(ttm_at(f, end)):
+            return pd.Timestamp(end)
+    return None
+
+
+def _prev_end(f: pd.DataFrame, end):
+    cand = _near(f, end - pd.Timedelta(days=365), 12)
+    return None if cand.empty else cand["end"].iloc[0]
+
+
+def _oe(ttm: dict) -> float:
+    """Same owner-earnings definition as fundamentals.add_derived (SBC deducted)."""
+    ni, dna, capex, cfo, sbc = (ttm.get(k, np.nan) for k in ("net_income", "dna", "capex", "cfo", "sbc"))
+    capex = abs(capex) if capex == capex else 0.0
+    sbc = abs(sbc) if sbc == sbc else 0.0
+    if dna == dna and ni == ni:
+        return ni + dna - min(capex, dna) - sbc
+    return cfo - capex - sbc if cfo == cfo else np.nan
+
+
+def company_ttm(cf: dict) -> dict:
+    facts = {k: _facts(cf, k) for k in KEYS}
+    anchor = facts["revenue"] if not facts["revenue"].empty else facts["net_income"]
+    if anchor.empty:
+        return {}
+    end = _latest_end(anchor)
+    if end is None:
+        return {}
+    prev = _prev_end(anchor, end)
+
+    def at(e):
+        return {k: (ttm_at(f, e) if (e is not None and not f.empty) else np.nan) for k, f in facts.items()}
+    now, before = at(end), at(prev)
+
+    def gm(t):
+        gp = t["gross_profit"]
+        if gp != gp and t["cost_of_revenue"] == t["cost_of_revenue"]:
+            gp = t["revenue"] - t["cost_of_revenue"]
+        return gp / t["revenue"] if t["revenue"] and t["revenue"] > 0 else np.nan
+
+    def yoy(a, b):
+        return a / b - 1 if (a == a and b == b and b > 0) else np.nan
+
+    oe_now, oe_prev = _oe(now), _oe(before)
+    return {"ttm_end": end.date(), "rev_ttm": now["revenue"],
+            "rev_ttm_yoy": yoy(now["revenue"], before["revenue"]),
+            "ni_ttm": now["net_income"], "oe_ttm": oe_now, "oe_ttm_yoy": yoy(oe_now, oe_prev),
+            "gm_ttm": gm(now), "gm_ttm_prev": gm(before)}
+
+
+def ttm_metrics(client: SecClient, ciks, max_age_days: float = 7, log=print) -> pd.DataFrame:
+    ciks = [int(c) for c in ciks]
+    log(f"[ttm] companyfacts for {len(ciks)} companies (cached {max_age_days:g} days)")
+    rows = []
+    for i, cik in enumerate(ciks, 1):
+        try:
+            cf = client.get_json(FACTS_URL.format(cik=cik), f"{CACHE_DIR}/CIK{cik:010d}.json",
+                                 max_age_days, transform=_trim)
+        except Exception as e:  # noqa: BLE001  (one bad company must not stop the run)
+            log(f"  CIK {cik}: {e}")
+            cf = None
+        rows.append({"cik": cik, **(company_ttm(cf) if cf else {})})
+        if i % 25 == 0:
+            log(f"  {i}/{len(ciks)}  (downloaded {client.n_fetched})")
+    cols = ["cik", "ttm_end", "rev_ttm", "rev_ttm_yoy", "ni_ttm", "oe_ttm", "oe_ttm_yoy", "gm_ttm", "gm_ttm_prev"]
+    return pd.DataFrame(rows).reindex(columns=cols)
+
+
+def apply_red_flags(df: pd.DataFrame, rcfg: dict | None) -> pd.DataFrame:
+    """Flag deteriorating recent trends; a flagged BUY-ZONE is downgraded to WATCH."""
+    rc = {**REDFLAG_DEFAULTS, **(rcfg or {})}
+    df = df.copy()
+    flags = []
+    for r in df.to_dict("records"):
+        f = []
+        # deceleration vs the business's own recent history (5y revenue CAGR, else 10y).
+        # The base-case growth already includes TTM growth, so it is not the yardstick.
+        ry = r.get("rev_ttm_yoy")
+        g = r.get("revenue_cagr_5y")
+        if g is None or g != g:
+            g = r.get("revenue_cagr")
+        if g == g and g is not None:
+            g = min(g, rc["growth_cap"])   # 38% -> 25% is not a problem when valuation caps at 12%
+        if ry == ry and ry is not None:
+            if ry < rc["revenue_ttm_yoy_min"]:
+                f.append(f"营收TTM下滑 {ry:+.1%}")
+            elif g == g and g is not None and ry < g - rc["growth_gap_max"]:
+                f.append(f"营收减速 TTM {ry:+.1%} vs 历史 {g:.1%}")
+        oy = r.get("oe_ttm_yoy")
+        if oy == oy and oy is not None and oy < rc["oe_ttm_yoy_min"]:
+            f.append(f"股东盈余TTM下滑 {oy:+.1%}")
+        gt, gmed = r.get("gm_ttm"), r.get("gm_median")
+        if gt == gt and gmed == gmed and gt is not None and gmed is not None and gt < gmed - rc["gm_drop_max"]:
+            f.append(f"毛利率TTM {gt:.1%} 低于10年中位数 {gmed:.1%}")
+        flags.append(f if rc["enabled"] else [])
+    df["red_flags"] = ["; ".join(f) for f in flags]
+    df["n_red_flags"] = [len(f) for f in flags]
+    down = (df["verdict"] == "BUY-ZONE") & (df["n_red_flags"] > 0)
+    df.loc[down, "verdict"] = "WATCH"
+    df.loc[down, "notes"] = [("; ".join(x for x in (n, "红旗降级(原BUY-ZONE)") if x))
+                             for n in df.loc[down, "notes"].fillna("")]
+    df["downgraded"] = down
+    no_q = df["ttm_end"].isna() if "ttm_end" in df else pd.Series(True, index=df.index)
+    df.loc[no_q, "red_flags"] = "无季度数据"
+    return df
+

@@ -44,8 +44,30 @@ def _gm_downside(gm: pd.Series) -> dict:
     return {"gm_down_dev": down, "gm_trend": trend}
 
 
+SCALES = (1e3, 1e6)
+
+
+def fix_scale(val: pd.Series, ref: pd.Series, lo=0.6, hi=1.6):
+    """Some filers tag a fact without its scale (e.g. net income 841 instead of 841,000,000,
+    seen for ANET and LOPE in 10-K XBRL from 2021). Where `val` is >100x smaller than the
+    reference and x1,000 or x1,000,000 brings it within [lo, hi] of it, rescale.
+    Returns (fixed series, boolean mask of rescaled rows)."""
+    val = val.copy()
+    fixed = pd.Series(False, index=val.index)
+    tiny = ref.notna() & val.notna() & (ref.abs() > 0) & (val.abs() * 100 < ref.abs())
+    for f in SCALES:
+        ok = tiny & ~fixed & ((val * f / ref).between(lo, hi))
+        val[ok] = val[ok] * f
+        fixed |= ok
+    return val, fixed
+
+
 def add_derived(p: pd.DataFrame) -> pd.DataFrame:
     p = p.copy()
+    # net income sanity check against pretax - tax (else operating income after a 21% tax)
+    big = lambda s: s.where(s.abs() > p["revenue"].abs() * 0.01)
+    ref = big(p["pretax_income"] - p["income_tax"].fillna(0)).fillna(big(p["operating_income"] * 0.79))
+    p["net_income"], p["ni_scale_fixed"] = fix_scale(p["net_income"], ref)
     gp = p["gross_profit"].fillna(p["revenue"] - p["cost_of_revenue"])
     p["gross_margin"] = gp / p["revenue"].where(p["revenue"] > 0)
 
@@ -56,6 +78,8 @@ def add_derived(p: pd.DataFrame) -> pd.DataFrame:
     debt = p["debt_total"].fillna(p["debt_noncurrent"].fillna(0) + p["debt_current"].fillna(0))
     p["total_debt"] = debt + p["short_term_debt"].fillna(0)
     p["cash"] = p["cash"].fillna(0)
+    sti = p["short_term_investments"] if "short_term_investments" in p else pd.Series(np.nan, index=p.index)
+    p["liquid"] = p["cash"] + sti.fillna(0)   # valuation only; ROIC keeps plain cash (conservative)
 
     eq = p["equity"].where(p["equity"] > 0)
     ic = (p["equity"] + p["total_debt"] - p["cash"])
@@ -73,9 +97,20 @@ def add_derived(p: pd.DataFrame) -> pd.DataFrame:
     # Owner earnings = NI + D&A - maintenance capex; maintenance capex ~= min(capex, D&A).
     # Working-capital swings are smoothed by using a 3-year average downstream.
     maint = np.minimum(p["capex"].fillna(0), p["dna"].fillna(p["capex"].fillna(0)))
+    # Stock-based compensation is a real cost to owners (dilution, or cash spent on buybacks
+    # to offset it), so it is deducted. Missing SBC (not reported / not cached) counts as 0.
+    sbc = p["sbc"].abs() if "sbc" in p else pd.Series(np.nan, index=p.index)
+    p["sbc"] = sbc
     oe = p["net_income"] + p["dna"].fillna(0) - maint
-    p["owner_earnings"] = oe.where(p["dna"].notna(), p["fcf"])
+    p["owner_earnings"] = oe.where(p["dna"].notna(), p["fcf"]) - sbc.fillna(0)
     return p
+
+
+def _oe_margins(oe: pd.Series, rev: pd.Series) -> dict:
+    m = (oe / rev.where(rev > 0)).dropna()
+    r3 = rev.tail(3).where(rev.tail(3) > 0)
+    return {"oe_margin_median": m.median() if len(m) >= 5 else np.nan,
+            "oe_margin_3y": oe.tail(3).sum() / r3.sum() if r3.notna().all() and r3.sum() > 0 else np.nan}
 
 
 def aggregate(p: pd.DataFrame, history_years: int = 10) -> pd.DataFrame:
@@ -109,7 +144,9 @@ def aggregate(p: pd.DataFrame, history_years: int = 10) -> pd.DataFrame:
             "positive_ni_ratio": (g["net_income"] > 0).mean(),
             "fcf_conversion": g["fcf"].sum() / ni_sum if ni_sum > 0 else np.nan,
             "capex_to_ni": g["capex"].sum() / ni_sum if ni_sum > 0 else np.nan,
-            "total_debt": last["total_debt"], "cash": last["cash"],
+            "total_debt": last["total_debt"], "cash": last["cash"], "liquid": last["liquid"],
+            "sbc_3y_avg": g["sbc"].tail(3).mean(),
+            "ni_scale_fixed": int(g["ni_scale_fixed"].sum()) if "ni_scale_fixed" in g else 0,
             "debt_payback_years": (last["total_debt"] / ni3) if ni3 > 0 else np.nan,
             "share_change_5y": sh.iloc[-1] / sh_old - 1 if sh_old > 0 else np.nan,
             "diluted_shares": sh.iloc[-1] if len(sh) else np.nan,
@@ -118,6 +155,8 @@ def aggregate(p: pd.DataFrame, history_years: int = 10) -> pd.DataFrame:
             "revenue_cagr": _cagr(rev.iloc[0], rev.iloc[-1], n - 1),
             "revenue_cagr_5y": _cagr(rev.iloc[-6], rev.iloc[-1], 5) if n >= 6 else np.nan,
             "oe_3y_avg": oe.tail(3).mean(),
+            # for normalised earnings: OE margin over the cycle vs the last 3 years
+            **_oe_margins(oe, rev),
             "oe_cagr": _cagr(oe.head(3).mean(), oe.tail(3).mean(), n - 3) if n >= 6 else np.nan,
             "_roic_series": g["roic"].to_numpy(),
         }
@@ -166,3 +205,23 @@ def apply_checks(agg: pd.DataFrame, qcfg: dict) -> pd.DataFrame:
     agg["n_fails"] = [len(f) for f in fails]
     agg["quality_pass"] = agg["n_fails"] == 0
     return agg
+
+
+YEARLY_COLS = ["revenue", "net_income", "fcf", "owner_earnings", "sbc", "capex", "roic", "roe",
+               "gross_margin", "debt_to_equity", "total_debt", "cash", "diluted_shares"]
+
+
+def yearly(p: pd.DataFrame, ciks, history_years: int = 10) -> pd.DataFrame:
+    """Long table (cik, year, metrics...) of the same fiscal years `aggregate` used,
+    for the given companies. Diluted shares are split-adjusted. Feeds the HTML report."""
+    p = p[p["net_income"].notna() & p["cik"].isin(set(ciks))].sort_values(["cik", "year"])
+    out = []
+    for cik, g in p.groupby("cik", sort=False):
+        g = g.tail(history_years)
+        rows = g[["cik", "year"] + YEARLY_COLS].copy()
+        sh, _ = split_adjust(g.set_index("year")["diluted_shares"])
+        rows["diluted_shares"] = rows["year"].map(sh)
+        out.append(rows)
+    if not out:
+        return pd.DataFrame(columns=["cik", "year"] + YEARLY_COLS)
+    return pd.concat(out, ignore_index=True)

@@ -24,8 +24,10 @@ class SecClient:
         self._last = 0.0
         self.n_fetched = 0
 
-    def get_json(self, url: str, cache_name: str, max_age_days: float | None = None):
-        """Return parsed JSON (None for 404). Cached forever unless max_age_days is set."""
+    def get_json(self, url: str, cache_name: str, max_age_days: float | None = None,
+                 transform=None):
+        """Return parsed JSON (None for 404). Cached forever unless max_age_days is set.
+        `transform` trims a fresh download before it is cached (e.g. large companyfacts)."""
         path = self.cache / cache_name
         if path.exists():
             fresh = max_age_days is None or (time.time() - path.stat().st_mtime) < max_age_days * 86400
@@ -35,6 +37,8 @@ class SecClient:
         if self.offline:
             return None
         data = self._fetch(url)
+        if data is not None and transform is not None:
+            data = transform(data)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("null" if data is None else json.dumps(data), encoding="utf-8")
         return data
