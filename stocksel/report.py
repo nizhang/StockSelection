@@ -23,12 +23,13 @@ CAND_COLS = [
     "years", "last_fy", "roic_median", "roic_years_below_floor", "roe_median", "debt_to_equity",
     "gm_median", "gm_down_dev", "gm_trend", "positive_ni_ratio", "fcf_conversion", "capex_to_ni",
     "debt_payback_years", "share_change_5y", "revenue_cagr", "revenue_cagr_5y", "oe_3y_avg",
-    "oe_cagr", "cash", "liquid", "sbc_3y_avg", "total_debt", "earnings_yield", "ey_spread_vs_10y", "implied_growth",
+    "oe_cagr", "cash", "liquid", "sbc_3y_avg", "sbc_estimated", "total_debt",
+    "dividend_yield", "buyback_yield", "shareholder_yield", "one_off_hint", "earnings_yield", "ey_spread_vs_10y", "implied_growth",
     "growth_assumed", "intrinsic_value", "price_to_value", "revenue",
     "oe_normalized", "oe_base", "oe_margin_median", "oe_margin_3y", "margin_vs_median",
     "growth_bear", "growth_bull", "intrinsic_value_bear", "intrinsic_value_bull",
     "price_to_value_bear", "price_to_value_bull",
-    "ttm_end", "rev_ttm", "rev_ttm_yoy", "ni_ttm", "oe_ttm", "oe_ttm_yoy", "gm_ttm",
+    "ttm_end", "rev_ttm", "rev_ttm_yoy", "rev_q", "rev_q_yoy", "next_earnings", "days_to_earnings", "ni_ttm", "oe_ttm", "oe_ttm_yoy", "gm_ttm",
     "red_flags", "n_red_flags", "downgraded",
     "expected_return", "price_buy", "price_fair", "price_trim1", "price_trim2", "price_exit",
     "price_zone", "reward_risk", "trim_return", "exit_return",
@@ -98,7 +99,7 @@ def build_report(out, cfg: dict, log=print) -> Path:
     data = {
         "date": out.name,
         "meta": _load_meta(out),
-        "cfg": {"valuation": cfg["valuation"], "size": cfg["size"],
+        "cfg": {"valuation": cfg["valuation"], "size": cfg["size"], "report": cfg.get("report", {}),
                 "roic_floor": cfg["quality"]["roic_floor"]},
         "checks": checks,
         "candidates": _records(cand),
@@ -172,6 +173,7 @@ TEMPLATE = r"""<!DOCTYPE html>
   .flags { margin-top:6px; color:#b3261e; font-weight:600; }
   .ttm { margin-top:4px; color:var(--muted); }
   td.flag { color:#b3261e; font-weight:600; }
+  .soon { color:#fff; background:#b3261e; border-radius:4px; padding:0 5px; font-size:12px; }
   .manual { margin:10px 0 0; padding-left:20px; color:var(--muted); }
   .empty { color:var(--muted); padding:30px; text-align:center; }
 </style>
@@ -370,15 +372,17 @@ const PCOLS = [
   ["ticker","Ticker","","l"], ["name","Name","","l name"], ["verdict","Verdict","verdict","l"],
   ["price","Price","px"], ["expected_return","预期年化","er"], ["price_buy","买入价","px"], ["price_fair","合理价","px"],
   ["price_trim1","减仓①","px"], ["price_trim2","减仓②","px"], ["price_exit","清仓价","px"],
-  ["price_zone","价位区","","l"], ["reward_risk","上涨/下跌","x"], ["n_red_flags","红旗","flags"], ["notes","Notes","","l"]];
+  ["price_zone","价位区","","l"], ["reward_risk","上涨/下跌","x"], ["n_red_flags","红旗","flags"],
+  ["next_earnings","财报","earn","l"], ["notes","Notes","","l"]];
 const VCOLS = [
   ["ticker","Ticker","","l"], ["name","Name","","l name"], ["verdict","Verdict","verdict","l"],
   ["size_bucket","Size","","l"], ["market_cap","Mcap $B","bn"], ["roic_median","ROIC med","pct"],
   ["roe_median","ROE med","pct"], ["gm_median","GM med","pct"], ["fcf_conversion","FCF/NI","x"],
   ["revenue_cagr","Rev CAGR","pct1"], ["earnings_yield","OE yield","pct1"], ["implied_growth","Implied g","pct1"],
   ["growth_assumed","Assumed g","pct1"], ["price_to_value","P/IV","x"], ["price_to_value_bear","P/IV bear","x"],
-  ["margin_vs_median","Margin/10y","x"], ["rev_ttm_yoy","Rev TTM yoy","pct1"], ["oe_ttm_yoy","OE TTM yoy","pct1"],
-  ["n_red_flags","红旗","flags"], ["analysts","Analysts","int"],
+  ["margin_vs_median","Margin/10y","x"], ["rev_ttm_yoy","Rev TTM yoy","pct1"], ["rev_q_yoy","Rev 最新季 yoy","pct1"],
+  ["oe_ttm_yoy","OE TTM yoy","pct1"], ["next_earnings","财报","earn","l"],
+  ["n_red_flags","红旗","flags"], ["shareholder_yield","股东回报","shy"], ["analysts","Analysts","int"],
   ["sic_desc","Industry","","l"], ["notes","Notes","","l"]];
 let COLS = VCOLS;
 let sortKey = "price_to_value", sortAsc = true, selected = null;
@@ -425,6 +429,12 @@ function tableRows() {
   });
   return rs;
 }
+const WARN = (D.cfg.report || {}).earnings_warn_days ?? 7;
+function earnCell(r) {
+  if (!r.next_earnings) return "–";
+  const d = r.days_to_earnings, md = String(r.next_earnings).slice(5).replace("-", "/");
+  return isNum(d) && d >= 0 && d <= WARN ? `<span class="soon" title="${d}天后发布财报：数据和评级即将更新">${md} · ${d}天</span>` : md;
+}
 function drawTable() {
   const rs = tableRows();
   document.getElementById("count").textContent = `${rs.length} / ${C.length} 家 · 点表头排序`;
@@ -432,6 +442,8 @@ function drawTable() {
     COLS.map(([k, , f, cls]) => {
       if (f === "verdict") return `<td class="l">${badge(r.verdict)}` +
         (r.quality_pass ? "" : ` <span class="nm">near-miss</span>`) + "</td>";
+      if (f === "earn") return `<td class="l">${earnCell(r)}</td>`;
+      if (f === "shy") return `<td title="股息 ${fmt(r.dividend_yield, "pct1")}（含特别股息）+ 回购 ${fmt(r.buyback_yield, "pct1")}，上一财年现金 ÷ 市值">${fmt(r.shareholder_yield, "pct1")}</td>`;
       if (f === "flags") return r.n_red_flags ? `<td class="flag" title="${esc(r.red_flags)}">⚑ ${r.n_red_flags}</td>`
                                               : `<td class="nm" title="${esc(r.red_flags || "")}">${r.ttm_end ? "" : "–"}</td>`;
       const v = fmt(r[k], f);
@@ -463,11 +475,13 @@ function showDetail(cik, scroll) {
     <div class="facts">
       <span>${esc(r.sic_desc || "")} (SIC ${r.sic ?? "–"})</span><span>${esc(r.exchanges || "")}</span>
       <span>Mcap <b>${fmt(r.market_cap, "bn$")}</b></span><span>Price <b>${fmt(r.price, "x")}</b></span>
-      <span>Analysts <b>${fmt(r.analysts, "int")}</b></span><span>FY ${r.last_fy ?? "–"} · ${r.years ?? "–"} 年数据</span>
+      <span>Analysts <b>${fmt(r.analysts, "int")}</b></span><span>下次财报 ${earnCell(r)}</span>
+      <span>股东回报 <b>${fmt(r.shareholder_yield, "pct1")}</b>（股息 ${fmt(r.dividend_yield, "pct1")} + 回购 ${fmt(r.buyback_yield, "pct1")}）</span><span>FY ${r.last_fy ?? "–"} · ${r.years ?? "–"} 年数据</span>
     </div>
     ${r.notes ? `<div class="notes">ⓘ ${esc(r.notes)}</div>` : ""}
     ${r.n_red_flags ? `<div class="flags">⚑ 红旗：${esc(r.red_flags)}</div>` : ""}
     <div class="ttm">${r.ttm_end ? `TTM 截至 ${esc(r.ttm_end)}：营收 ${fmt(r.rev_ttm, "bn$")} (${fmt(r.rev_ttm_yoy, "pct1")} yoy) · ` +
+      `最新单季营收 ${fmt(r.rev_q, "bn$")} (${fmt(r.rev_q_yoy, "pct1")} yoy) · ` +
       `股东盈余 ${fmt(r.oe_ttm, "bn$")} (${fmt(r.oe_ttm_yoy, "pct1")} yoy) · 毛利率 ${fmt(r.gm_ttm, "pct1")}` : "没有季度数据（外国公司只有年报，或 10-Q 数据不全）"}</div>
     <div class="chips">${D.checks.map(c => checkChip(r, c)).join("")}</div>
     <div class="row">
@@ -541,16 +555,16 @@ function showDetail(cik, scroll) {
       {type:"bar", orientation:"h", y:["市值 Mcap"], x:[B(mc)], marker:{color:VCOL[r.verdict]},
        hovertemplate:"Mcap $%{x:.2f}B<extra></extra>"}],
       {...BASE, title:{text:`估值区间 · P/IV bear ${fmt(r.price_to_value_bear, "x")} / base ${fmt(r.price_to_value, "x")} / bull ${fmt(r.price_to_value_bull, "x")}`, font:{size:13}},
-       showlegend:false, margin:{l:90,r:20,t:35,b:95}, xaxis:{range:[0, B(xmax)], tickprefix:"$", ticksuffix:"B"},
+       showlegend:false, margin:{l:90,r:20,t:35,b:135}, xaxis:{range:[0, B(xmax)], tickprefix:"$", ticksuffix:"B"},
        shapes:[{type:"line", x0:B(buy), x1:B(buy), yref:"paper", y0:0, y1:1, line:{color:"#1a9b5b", dash:"dash", width:2}}],
        annotations:[
          {x:B(buy), y:1.02, yref:"paper", text:`买入线 ${((1 - V.margin_of_safety) * 100).toFixed(0)}% base`, showarrow:false, font:{color:"#1a9b5b"}},
-         {x:0, xref:"paper", y:-0.42, yref:"paper", xanchor:"left", showarrow:false, align:"left",
+         {x:0, xref:"paper", y:-0.62, yref:"paper", xanchor:"left", showarrow:false, align:"left",
           text:`增长 bear/base/bull ${pct(r.growth_bear)} / ${pct(r.growth_assumed)} / ${pct(r.growth_bull)} · 隐含 ${pct(r.implied_growth)}` +
                `<br>OE 3年均 ${fmt(r.oe_3y_avg, "bn$")} · 正常化 ${fmt(r.oe_normalized, "bn$")} → 估值用 ${fmt(r.oe_base, "bn$")}` +
-               ` · OE yield ${pct(r.earnings_yield)} vs 10y ${T != null ? (T*100).toFixed(2) + "%" : "?"}` +
+               `<br>OE yield ${pct(r.earnings_yield)} vs 10y ${T != null ? (T*100).toFixed(2) + "%" : "?"}` +
                ` · 净现金(含短期投资) ${fmt((r.liquid ?? r.cash ?? 0) - (r.total_debt ?? 0), "bn$")}` +
-               ` · SBC 3年均 ${fmt(r.sbc_3y_avg, "bn$")}（已从OE扣除）`}]}, PCFG);
+               `<br>SBC 3年均 ${fmt(r.sbc_3y_avg, "bn$")}（${r.sbc_estimated ? "按股本稀释估算，" : ""}已从OE扣除）`}]}, PCFG);
   } else {
     Plotly.newPlot("dVal", [], noData("无法估值（缺市值或股东盈余≤0）"), PCFG);
   }

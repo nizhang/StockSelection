@@ -52,8 +52,10 @@ def net_cash(df: pd.DataFrame) -> np.ndarray:
 
 
 def growth_candidates(row) -> list[float]:
-    # latest TTM revenue growth (10-Q) keeps the base case honest when a business decelerates
-    cands = [row.get("revenue_cagr"), row.get("revenue_cagr_5y"), row.get("oe_cagr"), row.get("rev_ttm_yoy")]
+    # latest TTM and latest-quarter revenue growth (10-Q) keep the base case honest when a
+    # business decelerates; the lowest candidate wins (conservative by design)
+    cands = [row.get("revenue_cagr"), row.get("revenue_cagr_5y"), row.get("oe_cagr"),
+             row.get("rev_ttm_yoy"), row.get("rev_q_yoy")]
     return [float(c) for c in cands if c is not None and not math.isnan(c)]
 
 
@@ -165,8 +167,41 @@ def price_levels(df: pd.DataFrame, vcfg: dict, treasury: float) -> pd.DataFrame:
 VERDICTS = ["BUY-ZONE", "VALUE-TRAP?", "CYCLICAL-PEAK?", "WATCH", "EXPENSIVE", "NO PRICE"]
 
 
-def value(df: pd.DataFrame, vcfg: dict, treasury: float) -> pd.DataFrame:
+def estimate_missing_sbc(df: pd.DataFrame) -> pd.DataFrame:
+    """When no SBC is reported but the share count grows, assume the dilution is equity pay:
+    SBC ~ annual share growth x market cap. Deducted from owner earnings (3y avg and the
+    normalised figure, via the margin). Marked in `sbc_estimated`."""
     df = df.copy()
+    sbc = df["sbc_3y_avg"] if "sbc_3y_avg" in df else pd.Series(np.nan, index=df.index)
+    ch = df["share_change_5y"] if "share_change_5y" in df else pd.Series(np.nan, index=df.index)
+    # above ~3%/yr, share growth is more likely issuance or acquisitions than equity pay
+    growth = ((1 + ch.clip(lower=0)) ** (1 / 5) - 1).clip(upper=0.03)
+    est = (growth * df["market_cap"]).where((sbc.isna() | (sbc <= 0)) & (ch > 0.002))
+    df["sbc_estimated"] = est.notna()
+    df["sbc_3y_avg"] = sbc.where(~df["sbc_estimated"], est)
+    rev = df["revenue"].where(df["revenue"] > 0) if "revenue" in df else np.nan
+    df["oe_3y_avg"] = df["oe_3y_avg"] - est.fillna(0)
+    if "oe_margin_median" in df:
+        df["oe_margin_median"] = df["oe_margin_median"] - (est / rev).fillna(0)
+    if "oe_margin_3y" in df:
+        df["oe_margin_3y"] = df["oe_margin_3y"] - (est / rev).fillna(0)
+    return df
+
+
+def shareholder_yield(df: pd.DataFrame) -> pd.DataFrame:
+    """Last fiscal year's cash dividends (regular + special) and buybacks over market cap."""
+    df = df.copy()
+    mc = df["market_cap"].where(df["market_cap"] > 0)
+    div = df["dividends_last"] if "dividends_last" in df else pd.Series(0.0, index=df.index)
+    bb = df["buybacks_last"] if "buybacks_last" in df else pd.Series(0.0, index=df.index)
+    df["dividend_yield"] = div.fillna(0) / mc
+    df["buyback_yield"] = bb.fillna(0) / mc
+    df["shareholder_yield"] = df["dividend_yield"] + df["buyback_yield"]
+    return df
+
+
+def value(df: pd.DataFrame, vcfg: dict, treasury: float) -> pd.DataFrame:
+    df = shareholder_yield(estimate_missing_sbc(df.copy()))
     r, gt, n = vcfg["discount_rate"], vcfg["terminal_growth"], vcfg["dcf_years"]
     cap, floor = vcfg["growth_cap"], vcfg.get("growth_floor", -0.10)
     dg, dr = vcfg.get("scenario_growth_spread", 0.03), vcfg.get("scenario_rate_spread", 0.01)
@@ -243,6 +278,8 @@ def value(df: pd.DataFrame, vcfg: dict, treasury: float) -> pd.DataFrame:
             out.append("资本极轻(ROIC>200%)")
         if row.get("share_splits_adjusted", 0) > 0:
             out.append("股数已按拆股调整")
+        if row.get("sbc_estimated"):
+            out.append(f"SBC为估算(股本年增{(1 + row['share_change_5y']) ** 0.2 - 1:.1%}, 约${row['sbc_3y_avg'] / 1e6:,.0f}M)")
         if row.get("ni_scale_fixed", 0) > 0:
             out.append(f"净利润单位已修正({int(row['ni_scale_fixed'])}年, SEC数据缺比例)")
         if pk:

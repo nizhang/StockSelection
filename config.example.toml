@@ -56,6 +56,9 @@ growth_gap_max = 0.05                # TTM revenue growth this far below the 5y 
 oe_ttm_yoy_min = -0.10               # TTM owner earnings down more than 10%
 gm_drop_max = 0.03                   # TTM gross margin more than 3pp below its 10y median
 
+[report]
+earnings_warn_days = 7               # flag companies reporting results within this many days
+
 [size]
 hunting_min = 3e8                    # small/mid "hunting ground": $0.3B – $10B
 hunting_max = 1e10

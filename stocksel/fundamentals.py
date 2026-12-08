@@ -152,6 +152,8 @@ def aggregate(p: pd.DataFrame, history_years: int = 10) -> pd.DataFrame:
             "diluted_shares": sh.iloc[-1] if len(sh) else np.nan,
             "share_splits_adjusted": n_split,
             "buybacks_sum": g["buybacks"].sum(),
+            "buybacks_last": abs(last["buybacks"]) if pd.notna(last.get("buybacks")) else 0.0,
+            "dividends_last": abs(last["dividends_paid"]) if pd.notna(last.get("dividends_paid", np.nan)) else 0.0,
             "revenue_cagr": _cagr(rev.iloc[0], rev.iloc[-1], n - 1),
             "revenue_cagr_5y": _cagr(rev.iloc[-6], rev.iloc[-1], 5) if n >= 6 else np.nan,
             "oe_3y_avg": oe.tail(3).mean(),

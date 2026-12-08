@@ -13,8 +13,9 @@ from .concepts import DURATION
 from .sec_client import SecClient
 
 FACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json"
-KEYS = ["revenue", "cost_of_revenue", "gross_profit", "net_income", "cfo", "capex", "dna", "sbc"]
-CACHE_DIR = "companyfacts_v2"   # bump when KEYS change: cached files are trimmed to KEYS
+KEYS = ["revenue", "cost_of_revenue", "gross_profit", "operating_income", "net_income", "cfo",
+        "capex", "dna", "sbc"]
+CACHE_DIR = "companyfacts_v3"   # bump when KEYS change: cached files are trimmed to KEYS
 _TAGS = {(tax, tag) for k in KEYS for tax, tag, _ in DURATION[k]}
 
 DAY = pd.Timedelta(days=1)
@@ -83,6 +84,49 @@ def ttm_at(f: pd.DataFrame, end) -> float:
     return y + a - yp
 
 
+def quarter_at(f: pd.DataFrame, end) -> float:
+    """Discrete (3-month) value for the quarter ending at `end` (±3 days). Uses a reported
+    3-month fact; otherwise the longest period ending there (year-to-date or annual) minus
+    the year-to-date that ended one quarter earlier with the same start. That is how a
+    fiscal Q4, which 10-Ks rarely report on its own, is derived."""
+    here = _near(f, end, 3)
+    if here.empty:
+        return np.nan
+    q = here[here["dur"].between(80, 100)]
+    if not q.empty:
+        return float(q["val"].iloc[0])
+    long = here.sort_values("dur").tail(1)
+    if long.empty or int(long["dur"].iloc[0]) < 150:
+        return np.nan
+    start = long["start"].iloc[0]
+    before = _near(f, end - pd.Timedelta(days=91), 12)
+    before = before[(before["start"] - start).abs() <= pd.Timedelta(days=5)]
+    if before.empty:
+        return np.nan
+    return float(long["val"].iloc[0]) - float(before.sort_values("dur").tail(1)["val"].iloc[0])
+
+
+def margin_jumps(rev: pd.DataFrame, oi: pd.DataFrame, end, threshold: float = 0.03):
+    """Quarters in the TTM window whose operating margin rose more than `threshold` vs the
+    same quarter a year earlier: often a one-off (settlement, asset sale, refund) worth
+    checking by hand. Returns [(quarter end, margin change)]."""
+    if rev.empty or oi.empty or end is None:
+        return []
+    ends = sorted({e for e in rev["end"].unique() if end - pd.Timedelta(days=280) <= e <= end})
+    out = []
+    for e in ends:
+        e = pd.Timestamp(e)
+        prev = _prev_end(rev, e)
+        if prev is None:
+            continue
+        r1, o1, r0, o0 = quarter_at(rev, e), quarter_at(oi, e), quarter_at(rev, prev), quarter_at(oi, prev)
+        if all(x == x for x in (r1, o1, r0, o0)) and r1 > 0 and r0 > 0:
+            d = o1 / r1 - o0 / r0
+            if d > threshold:
+                out.append((e.date(), d))
+    return out
+
+
 def _latest_end(f: pd.DataFrame):
     """Most recent period end for which a TTM can be built (checks a few)."""
     for end in sorted(f["end"].unique(), reverse=True)[:4]:
@@ -130,8 +174,15 @@ def company_ttm(cf: dict) -> dict:
         return a / b - 1 if (a == a and b == b and b > 0) else np.nan
 
     oe_now, oe_prev = _oe(now), _oe(before)
-    return {"ttm_end": end.date(), "rev_ttm": now["revenue"],
+    # latest single quarter vs the same quarter a year earlier: reacts faster than TTM
+    rev_f = facts["revenue"]
+    q_now = quarter_at(rev_f, end) if not rev_f.empty else np.nan
+    q_prev = quarter_at(rev_f, prev) if (prev is not None and not rev_f.empty) else np.nan
+    jumps = margin_jumps(rev_f, facts["operating_income"], end)
+    hint = "; ".join(f"{e:%Y-%m-%d}季度营业利润率+{d * 100:.1f}pp" for e, d in jumps)
+    return {"one_off_hint": hint, "ttm_end": end.date(), "rev_ttm": now["revenue"],
             "rev_ttm_yoy": yoy(now["revenue"], before["revenue"]),
+            "rev_q": q_now, "rev_q_yoy": yoy(q_now, q_prev),
             "ni_ttm": now["net_income"], "oe_ttm": oe_now, "oe_ttm_yoy": yoy(oe_now, oe_prev),
             "gm_ttm": gm(now), "gm_ttm_prev": gm(before)}
 
@@ -150,7 +201,7 @@ def ttm_metrics(client: SecClient, ciks, max_age_days: float = 7, log=print) -> 
         rows.append({"cik": cik, **(company_ttm(cf) if cf else {})})
         if i % 25 == 0:
             log(f"  {i}/{len(ciks)}  (downloaded {client.n_fetched})")
-    cols = ["cik", "ttm_end", "rev_ttm", "rev_ttm_yoy", "ni_ttm", "oe_ttm", "oe_ttm_yoy", "gm_ttm", "gm_ttm_prev"]
+    cols = ["cik", "one_off_hint", "ttm_end", "rev_ttm", "rev_ttm_yoy", "rev_q", "rev_q_yoy", "ni_ttm", "oe_ttm", "oe_ttm_yoy", "gm_ttm", "gm_ttm_prev"]
     return pd.DataFrame(rows).reindex(columns=cols)
 
 
@@ -174,6 +225,9 @@ def apply_red_flags(df: pd.DataFrame, rcfg: dict | None) -> pd.DataFrame:
                 f.append(f"营收TTM下滑 {ry:+.1%}")
             elif g == g and g is not None and ry < g - rc["growth_gap_max"]:
                 f.append(f"营收减速 TTM {ry:+.1%} vs 历史 {g:.1%}")
+        qy = r.get("rev_q_yoy")
+        if qy == qy and qy is not None and qy < rc["revenue_ttm_yoy_min"] and not (ry == ry and ry is not None and ry < rc["revenue_ttm_yoy_min"]):
+            f.append(f"最新季度营收下滑 {qy:+.1%}")
         oy = r.get("oe_ttm_yoy")
         if oy == oy and oy is not None and oy < rc["oe_ttm_yoy_min"]:
             f.append(f"股东盈余TTM下滑 {oy:+.1%}")
@@ -182,6 +236,11 @@ def apply_red_flags(df: pd.DataFrame, rcfg: dict | None) -> pd.DataFrame:
             f.append(f"毛利率TTM {gt:.1%} 低于10年中位数 {gmed:.1%}")
         flags.append(f if rc["enabled"] else [])
     df["red_flags"] = ["; ".join(f) for f in flags]
+    # upward margin jumps are not red flags, but a one-off may flatter TTM earnings
+    if "one_off_hint" in df:
+        h = df["one_off_hint"].fillna("")
+        df["notes"] = [("; ".join(x for x in (n, f"可能含一次性项目({t})" if t else "") if x))
+                       for n, t in zip(df["notes"].fillna(""), h)]
     df["n_red_flags"] = [len(f) for f in flags]
     down = (df["verdict"] == "BUY-ZONE") & (df["n_red_flags"] > 0)
     df.loc[down, "verdict"] = "WATCH"

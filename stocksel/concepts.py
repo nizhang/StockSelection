@@ -49,6 +49,13 @@ DURATION = {
     "sbc": [
         ("us-gaap", "ShareBasedCompensation", "USD"),
         ("us-gaap", "AllocatedShareBasedCompensationExpense", "USD"),
+        ("us-gaap", "RestrictedStockExpense", "USD"),
+        ("us-gaap", "StockIssuedDuringPeriodValueShareBasedCompensation", "USD"),
+    ],
+    # cash dividends paid (regular + special): shareholder yield for cash-distributing companies
+    "dividends_paid": [
+        ("us-gaap", "PaymentsOfDividendsCommonStock", "USD"),
+        ("us-gaap", "PaymentsOfDividends", "USD"),
     ],
 }
 

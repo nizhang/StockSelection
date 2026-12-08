@@ -93,6 +93,7 @@ def run(cfg: dict, args, log=print) -> Path:
     keep = V.value(keep, vcfg, treasury)
     keep = V.price_levels(keep, vcfg, treasury)
     keep = Q.apply_red_flags(keep, {"growth_cap": vcfg["growth_cap"], **(cfg.get("redflags") or {})})
+    keep = M.earnings_soon(keep, cfg.get("report", {}).get("earnings_warn_days", 7))
     log(f"[ttm] with TTM data: {int(keep['ttm_end'].notna().sum())}/{len(keep)}, "
         f"BUY-ZONE downgraded by red flags: {int(keep['downgraded'].sum())}")
     keep["hunting_ground"] = keep["market_cap"].between(cfg["size"]["hunting_min"], cfg["size"]["hunting_max"])
@@ -140,7 +141,9 @@ COLS = [("ticker", "Ticker", ""), ("name", "Name", ""), ("size_bucket", "Size", 
         ("earnings_yield", "OE yield", "pct1"), ("implied_growth", "Implied g", "pct1"),
         ("growth_assumed", "Assumed g", "pct1"), ("price_to_value", "P/IV", "x"),
         ("price_to_value_bear", "P/IV bear", "x"), ("margin_vs_median", "Margin/10y", "x"),
-        ("rev_ttm_yoy", "Rev TTM yoy", "pct1"), ("red_flags", "Red flags", ""),
+        ("rev_ttm_yoy", "Rev TTM yoy", "pct1"), ("rev_q_yoy", "Rev Q yoy", "pct1"),
+        ("shareholder_yield", "Sh. yield", "pct1"),
+        ("red_flags", "Red flags", ""),
         ("analysts", "Analysts", ""), ("sic_desc", "Industry", ""), ("notes", "Notes", "")]
 
 
@@ -156,7 +159,7 @@ PCOLS = [("ticker", "Ticker", ""), ("name", "Name", ""), ("verdict", "Verdict", 
          ("quality_pass", "Quality", "q"), ("price", "Price", "px"), ("expected_return", "Exp. return", "er"),
          ("price_buy", "买入价", "px"), ("price_fair", "合理价", "px"), ("price_trim1", "减仓①", "px"),
          ("price_trim2", "减仓②", "px"), ("price_exit", "清仓价", "px"), ("price_zone", "Zone", ""),
-         ("reward_risk", "Up/Down", "x"), ("red_flags", "Red flags", "")]
+         ("reward_risk", "Up/Down", "x"), ("red_flags", "Red flags", ""), ("next_earnings", "Earnings", "")]
 
 
 def _table(df, cols=COLS):

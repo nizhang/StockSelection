@@ -346,3 +346,74 @@ def test_ttm_with_unscaled_annual_fact():
     good = Qm.company_ttm(companyfacts(list(range(2016, 2026)), 1e9, 0.10))["rev_ttm"]
     last_annual["val"] = last_annual["val"] / 1e6
     assert abs(Qm.company_ttm(cf)["rev_ttm"] - good) < 1
+
+
+def test_latest_quarter_growth_and_q4_derivation():
+    from stocksel import quarterly as Qm
+    # annual 2024: 1000 (Q1-Q3 YTD 700); annual 2025: 1100 (YTD 800) -> Q4 = 300 vs 300 = 0%
+    # 2026: Q1 3-month 260 vs 2025 Q1 3-month 200 -> +30%
+    def F(s, e, v):
+        return pd.DataFrame([{"start": pd.Timestamp(s), "end": pd.Timestamp(e), "val": v}])
+    f = pd.concat([F("2024-01-01", "2024-12-31", 1000), F("2024-01-01", "2024-09-30", 700),
+                   F("2025-01-01", "2025-12-31", 1100), F("2025-01-01", "2025-09-30", 800),
+                   F("2025-01-01", "2025-03-31", 200), F("2026-01-01", "2026-03-31", 260)])
+    f["dur"] = (f["end"] - f["start"]).dt.days
+    assert Qm.quarter_at(f, pd.Timestamp("2025-12-31")) == 300
+    assert Qm.quarter_at(f, pd.Timestamp("2024-12-31")) == 300
+    assert Qm.quarter_at(f, pd.Timestamp("2026-03-31")) == 260
+    # the latest quarter joins the growth candidates and gets its own red flag
+    co = _co(0.12, 0.10, 0.10)
+    d = V.value(pd.DataFrame([{**co, "rev_ttm_yoy": 0.017, "rev_q_yoy": -0.04, "market_cap": 1e9}]), VCFG, 0.04).iloc[0]
+    assert abs(d["growth_assumed"] + 0.04) < 1e-12
+    r = Qm.apply_red_flags(pd.DataFrame([{"verdict": "BUY-ZONE", "notes": "", "revenue_cagr_5y": 0.03,
+                                          "rev_ttm_yoy": 0.017, "rev_q_yoy": -0.04, "ttm_end": "2026-08-02"}]), {})
+    assert "最新季度营收下滑 -4.0%" in r.loc[0, "red_flags"] and r.loc[0, "verdict"] == "WATCH"
+
+
+def test_earnings_date_parsing_and_warning():
+    import datetime as dtm
+    from stocksel import market as M
+    today = dtm.date(2026, 12, 7)
+    assert M.next_earnings_date({"Earnings Date": [dtm.date(2026, 12, 8)]}, today) == dtm.date(2026, 12, 8)
+    assert M.next_earnings_date({"Earnings Date": [dtm.date(2026, 9, 3)]}, today) is None  # past only
+    assert M.next_earnings_date({}, today) is None and M.next_earnings_date(None, today) is None
+    df = pd.DataFrame({"notes": ["", "x"], "next_earnings": ["2026-12-08", "2027-03-17"]})
+    out = M.earnings_soon(df, 7, today)
+    assert list(out["days_to_earnings"]) == [1, 100]
+    assert out.loc[0, "notes"] == "财报临近(12/08)" and out.loc[1, "notes"] == "x"
+
+
+def test_missing_sbc_is_estimated_from_dilution():
+    co = {**_co(0.03, 0.16, 0.16, rev=1.3e9), "sbc_3y_avg": np.nan, "share_change_5y": 0.0344,
+          "market_cap": 2.046e9}                                   # BKE-like
+    d = V.value(pd.DataFrame([co]), VCFG, 0.05).iloc[0]
+    est = ((1.0344) ** 0.2 - 1) * 2.046e9
+    assert d["sbc_estimated"] and abs(d["sbc_3y_avg"] - est) < 1
+    assert abs(d["oe_3y_avg"] - (0.16 * 1.3e9 - est)) < 1 and "SBC为估算" in d["notes"]
+    # reported SBC is left alone; shrinking share count -> no estimate
+    d2 = V.value(pd.DataFrame([{**co, "sbc_3y_avg": 5e6}, {**co, "share_change_5y": -0.05}]), VCFG, 0.05)
+    assert not d2["sbc_estimated"].any() and d2["sbc_3y_avg"].iloc[0] == 5e6
+
+
+def test_shareholder_yield():
+    d = V.shareholder_yield(pd.DataFrame([{"market_cap": 2e9, "dividends_last": 2.2e8, "buybacks_last": 0.0},
+                                          {"market_cap": 5e10, "dividends_last": 0.0, "buybacks_last": 6e9}]))
+    assert abs(d["dividend_yield"].iloc[0] - 0.11) < 1e-12 and abs(d["shareholder_yield"].iloc[1] - 0.12) < 1e-12
+
+
+def test_one_off_margin_jump_hint():
+    from stocksel import quarterly as Qm
+    def F(rows):
+        f = pd.DataFrame([{"start": pd.Timestamp(a), "end": pd.Timestamp(b), "val": v} for a, b, v in rows])
+        f["dur"] = (f["end"] - f["start"]).dt.days
+        return f
+    # Q1 margin 16% -> 20.6% (settlement); Q2 unchanged
+    rev = F([("2025-02-02", "2025-05-03", 272), ("2026-02-01", "2026-05-02", 289),
+             ("2025-05-04", "2025-08-02", 306), ("2026-05-03", "2026-08-01", 320)])
+    oi = F([("2025-02-02", "2025-05-03", 43.5), ("2026-02-01", "2026-05-02", 59.5),
+            ("2025-05-04", "2025-08-02", 55), ("2026-05-03", "2026-08-01", 57.6)])
+    j = Qm.margin_jumps(rev, oi, pd.Timestamp("2026-08-01"))
+    assert len(j) == 1 and str(j[0][0]) == "2026-05-02" and abs(j[0][1] - (59.5 / 289 - 43.5 / 272)) < 1e-12
+    d = Qm.apply_red_flags(pd.DataFrame([{"verdict": "BUY-ZONE", "notes": "", "ttm_end": "2026-08-01",
+                                          "one_off_hint": "2026-05-02季度营业利润率+4.6pp"}]), {})
+    assert "可能含一次性项目" in d.loc[0, "notes"] and d.loc[0, "verdict"] == "BUY-ZONE"
