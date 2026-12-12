@@ -75,11 +75,14 @@ def add_derived(p: pd.DataFrame) -> pd.DataFrame:
     p["tax_rate"] = tax_rate.fillna(0.21)
     p["nopat"] = p["operating_income"] * (1 - p["tax_rate"])
 
+    col = lambda k: p[k] if k in p else pd.Series(np.nan, index=p.index)
     debt = p["debt_total"].fillna(p["debt_noncurrent"].fillna(0) + p["debt_current"].fillna(0))
+    # convertible notes tagged separately: max() avoids double counting when also in LongTermDebt
+    debt = np.fmax(debt, col("convertible_debt"))
     p["total_debt"] = debt + p["short_term_debt"].fillna(0)
     p["cash"] = p["cash"].fillna(0)
-    sti = p["short_term_investments"] if "short_term_investments" in p else pd.Series(np.nan, index=p.index)
-    p["liquid"] = p["cash"] + sti.fillna(0)   # valuation only; ROIC keeps plain cash (conservative)
+    # valuation only; ROIC keeps plain cash (conservative)
+    p["liquid"] = p["cash"] + col("short_term_investments").fillna(0) + col("long_term_investments").fillna(0)
 
     eq = p["equity"].where(p["equity"] > 0)
     ic = (p["equity"] + p["total_debt"] - p["cash"])
@@ -92,7 +95,9 @@ def add_derived(p: pd.DataFrame) -> pd.DataFrame:
         np.where(p["equity"].notna() & (p["total_debt"] > 0), np.inf,
                  np.where(p["equity"].notna(), 0.0, np.nan)))
 
-    p["capex"] = p["capex"].abs()
+    # PP&E capex + capitalised software (missing software counts as 0)
+    sw = col("capex_software").abs()
+    p["capex"] = p["capex"].abs().add(sw, fill_value=0).where(p["capex"].notna() | sw.notna())
     p["fcf"] = p["cfo"] - p["capex"].fillna(0)
     # Owner earnings = NI + D&A - maintenance capex; maintenance capex ~= min(capex, D&A).
     # Working-capital swings are smoothed by using a 3-year average downstream.

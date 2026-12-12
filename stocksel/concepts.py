@@ -34,6 +34,12 @@ DURATION = {
         ("us-gaap", "PaymentsToAcquirePropertyPlantAndEquipment", "USD"),
         ("us-gaap", "PaymentsToAcquireProductiveAssets", "USD"),
     ],
+    # capitalised software / internal-use software development: real capex that the PP&E tag
+    # misses (e.g. ODDITY: $11.5M of $15.4M in FY2025). Added to capex for FCF.
+    "capex_software": [
+        ("us-gaap", "PaymentsToDevelopSoftware", "USD"),
+        ("us-gaap", "PaymentsForSoftware", "USD"),
+    ],
     "dna": [
         ("us-gaap", "DepreciationDepletionAndAmortization", "USD"),
         ("us-gaap", "DepreciationAmortizationAndAccretionNet", "USD"),
@@ -78,6 +84,17 @@ INSTANT = {
         ("us-gaap", "ShortTermBorrowings", "USD"),
         ("us-gaap", "CommercialPaper", "USD"),
     ],
+    # convertible / exchangeable notes are often tagged outside LongTermDebt (e.g. ODDITY's
+    # $550M 0% exchangeable notes). Combined with the debt above via max(), not a sum, because
+    # many filers report the same notes in both places.
+    "convertible_debt": [
+        ("us-gaap", "ConvertibleNotesPayable", "USD"),
+        ("us-gaap", "ConvertibleLongTermNotesPayable", "USD"),
+        ("us-gaap", "ConvertibleDebtNoncurrent", "USD"),
+        ("us-gaap", "ConvertibleSeniorNotesNoncurrent", "USD"),
+        ("us-gaap", "LongTermNotesPayable", "USD"),
+        ("us-gaap", "SeniorNotes", "USD"),
+    ],
     "cash": [
         ("us-gaap", "CashAndCashEquivalentsAtCarryingValue", "USD"),
         ("us-gaap", "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents", "USD"),
@@ -87,5 +104,12 @@ INSTANT = {
         ("us-gaap", "ShortTermInvestments", "USD"),
         ("us-gaap", "AvailableForSaleSecuritiesDebtSecuritiesCurrent", "USD"),
         ("us-gaap", "MarketableSecuritiesCurrent", "USD"),
+    ],
+    # long-term marketable debt securities: liquid treasury held beyond 12 months. Counted in
+    # net cash for valuation (symmetric with the debt it often funds); never in ROIC.
+    "long_term_investments": [
+        ("us-gaap", "AvailableForSaleSecuritiesDebtSecuritiesNoncurrent", "USD"),
+        ("us-gaap", "MarketableSecuritiesNoncurrent", "USD"),
+        ("us-gaap", "HeldToMaturitySecuritiesNoncurrent", "USD"),
     ],
 }

@@ -14,13 +14,14 @@ from .sec_client import SecClient
 
 FACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json"
 KEYS = ["revenue", "cost_of_revenue", "gross_profit", "operating_income", "net_income", "cfo",
-        "capex", "dna", "sbc"]
-CACHE_DIR = "companyfacts_v3"   # bump when KEYS change: cached files are trimmed to KEYS
+        "capex", "capex_software", "dna", "sbc"]
+CACHE_DIR = "companyfacts_v4"   # bump when KEYS change: cached files are trimmed to KEYS
 _TAGS = {(tax, tag) for k in KEYS for tax, tag, _ in DURATION[k]}
 
 DAY = pd.Timedelta(days=1)
 REDFLAG_DEFAULTS = {"enabled": True, "growth_cap": 0.12, "revenue_ttm_yoy_min": 0.0, "growth_gap_max": 0.05,
-                    "oe_ttm_yoy_min": -0.10, "gm_drop_max": 0.03}
+                    "oe_ttm_yoy_min": -0.10, "gm_drop_max": 0.03,
+                    "stale_days_max": 200, "drawdown_max": 0.60, "drawdown_fresh_days": 120}
 
 
 def _trim(cf: dict) -> dict:
@@ -143,7 +144,8 @@ def _prev_end(f: pd.DataFrame, end):
 def _oe(ttm: dict) -> float:
     """Same owner-earnings definition as fundamentals.add_derived (SBC deducted)."""
     ni, dna, capex, cfo, sbc = (ttm.get(k, np.nan) for k in ("net_income", "dna", "capex", "cfo", "sbc"))
-    capex = abs(capex) if capex == capex else 0.0
+    sw = ttm.get("capex_software", np.nan)
+    capex = (abs(capex) if capex == capex else 0.0) + (abs(sw) if sw == sw else 0.0)
     sbc = abs(sbc) if sbc == sbc else 0.0
     if dna == dna and ni == ni:
         return ni + dna - min(capex, dna) - sbc
@@ -205,10 +207,24 @@ def ttm_metrics(client: SecClient, ciks, max_age_days: float = 7, log=print) -> 
     return pd.DataFrame(rows).reindex(columns=cols)
 
 
-def apply_red_flags(df: pd.DataFrame, rcfg: dict | None) -> pd.DataFrame:
+def data_age_days(df: pd.DataFrame, today=None) -> pd.Series:
+    """Days from the end of the latest reported period (TTM end, else fiscal year end) to today.
+    Foreign filers (20-F) file no 10-Q, so their 'TTM' is the last annual report: often 9-15
+    months old while the business may have changed completely (ODDITY 2026)."""
+    today = pd.Timestamp(today or pd.Timestamp.today().normalize())
+    end = pd.to_datetime(df["ttm_end"], errors="coerce") if "ttm_end" in df else pd.Series(pd.NaT, index=df.index)
+    if "fy_end" in df:
+        end = end.fillna(pd.to_datetime(df["fy_end"], errors="coerce"))
+    return (today - end).dt.days
+
+
+def apply_red_flags(df: pd.DataFrame, rcfg: dict | None, today=None) -> pd.DataFrame:
     """Flag deteriorating recent trends; a flagged BUY-ZONE is downgraded to WATCH."""
     rc = {**REDFLAG_DEFAULTS, **(rcfg or {})}
     df = df.copy()
+    df["data_age_days"] = data_age_days(df, today)
+    if "year_high" in df and "price" in df:
+        df["drawdown_52w"] = df["price"] / df["year_high"].where(df["year_high"] > 0) - 1
     flags = []
     for r in df.to_dict("records"):
         f = []
@@ -234,6 +250,15 @@ def apply_red_flags(df: pd.DataFrame, rcfg: dict | None) -> pd.DataFrame:
         gt, gmed = r.get("gm_ttm"), r.get("gm_median")
         if gt == gt and gmed == gmed and gt is not None and gmed is not None and gt < gmed - rc["gm_drop_max"]:
             f.append(f"毛利率TTM {gt:.1%} 低于10年中位数 {gmed:.1%}")
+        # stale numbers: the screen is valuing a business as it was, not as it is
+        age = r.get("data_age_days")
+        if age == age and age is not None and age > rc["stale_days_max"]:
+            f.append(f"财务数据陈旧({int(age)}天{'，20-F无季报' if r.get('annual_form') in ('20-F', '40-F') else ''})")
+        # a deep drawdown means the market knows something; require recent numbers to keep BUY-ZONE
+        dd = r.get("drawdown_52w")
+        if (dd == dd and dd is not None and dd <= -rc["drawdown_max"] and age == age and age is not None
+                and age > rc["drawdown_fresh_days"] and not age > rc["stale_days_max"]):
+            f.append(f"较52周高点{dd:+.0%}且最新数据已{int(age)}天")
         flags.append(f if rc["enabled"] else [])
     df["red_flags"] = ["; ".join(f) for f in flags]
     # upward margin jumps are not red flags, but a one-off may flatter TTM earnings
@@ -248,6 +273,7 @@ def apply_red_flags(df: pd.DataFrame, rcfg: dict | None) -> pd.DataFrame:
                              for n in df.loc[down, "notes"].fillna("")]
     df["downgraded"] = down
     no_q = df["ttm_end"].isna() if "ttm_end" in df else pd.Series(True, index=df.index)
-    df.loc[no_q, "red_flags"] = "无季度数据"
+    df.loc[no_q, "red_flags"] = ["; ".join(x for x in ("无季度数据", f) if x)
+                                 for f in df.loc[no_q, "red_flags"].fillna("")]
     return df
 

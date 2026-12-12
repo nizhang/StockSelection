@@ -55,6 +55,9 @@ revenue_ttm_yoy_min = 0.0            # TTM revenue shrinking year over year
 growth_gap_max = 0.05                # TTM revenue growth this far below the 5y revenue CAGR = decelerating
 oe_ttm_yoy_min = -0.10               # TTM owner earnings down more than 10%
 gm_drop_max = 0.03                   # TTM gross margin more than 3pp below its 10y median
+stale_days_max = 200                 # latest reported period older than this = stale (20-F filers have no 10-Q)
+drawdown_max = 0.60                  # price down more than this from its 52-week high ...
+drawdown_fresh_days = 120            # ... needs numbers newer than this to keep BUY-ZONE
 
 [report]
 earnings_warn_days = 7               # flag companies reporting results within this many days

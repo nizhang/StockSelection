@@ -44,17 +44,18 @@ def next_earnings_date(calendar, today: dt.date | None = None):
 
 def market_data(tickers: list[str], use_yf: bool, analysts: bool,
                 prices_file: str | None, log=print, earnings: bool = True) -> pd.DataFrame:
-    """Columns: ticker, market_cap, price, analysts, next_earnings."""
+    """Columns: ticker, market_cap, price, year_high, analysts, next_earnings."""
     df = pd.DataFrame({"ticker": tickers}).drop_duplicates()
     df["market_cap"] = float("nan")
     df["price"] = float("nan")
+    df["year_high"] = float("nan")
     df["analysts"] = float("nan")
     df["next_earnings"] = None
     df = df.set_index("ticker")
 
     if prices_file:
         m = pd.read_csv(prices_file).set_index("ticker")
-        df.update(m[[c for c in ("market_cap", "price", "analysts", "next_earnings") if c in m]])
+        df.update(m[[c for c in ("market_cap", "price", "year_high", "analysts", "next_earnings") if c in m]])
 
     if use_yf:
         import yfinance as yf
@@ -67,6 +68,10 @@ def market_data(tickers: list[str], use_yf: bool, analysts: bool,
                 fi = tk.fast_info
                 df.at[t, "market_cap"] = fi["marketCap"]
                 df.at[t, "price"] = fi["lastPrice"]
+                try:
+                    df.at[t, "year_high"] = fi["yearHigh"]
+                except Exception:  # noqa: BLE001  (52-week high is optional)
+                    pass
                 if analysts:
                     df.at[t, "analysts"] = tk.info.get("numberOfAnalystOpinions")
                 if earnings:

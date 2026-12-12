@@ -129,7 +129,8 @@ def test_end_to_end(tmp_path):
     assert "BANK" not in c.index and "LOWQ" not in c.index
     assert c.loc["GOOD", "verdict"] == "BUY-ZONE"
     assert abs(c.loc["GOOD", "rev_ttm_yoy"] - 0.08) < 1e-9 and c.loc["GOOD", "n_red_flags"] == 0
-    assert c.loc["PRICY", "red_flags"] == "无季度数据"
+    assert c.loc["PRICY", "red_flags"].startswith("无季度数据")
+    assert "财务数据陈旧" in c.loc["PRICY", "red_flags"]           # last 10-K is >200 days old
     assert c.loc["PRICY", "verdict"] == "EXPENSIVE"
     assert "外国公司(20-F, China)" in c.loc["ADR", "notes"]
     assert "股数已按拆股调整" in c.loc["GOOD", "notes"]
@@ -417,3 +418,51 @@ def test_one_off_margin_jump_hint():
     d = Qm.apply_red_flags(pd.DataFrame([{"verdict": "BUY-ZONE", "notes": "", "ttm_end": "2026-08-01",
                                           "one_off_hint": "2026-05-02季度营业利润率+4.6pp"}]), {})
     assert "可能含一次性项目" in d.loc[0, "notes"] and d.loc[0, "verdict"] == "BUY-ZONE"
+
+
+def test_convertible_debt_long_term_investments_and_software_capex():
+    """ODDITY FY2025: $550M exchangeable notes outside LongTermDebt, $362M long-term marketable
+    securities, $11.5M capitalised software next to $3.9M PP&E capex."""
+    from stocksel.fundamentals import add_derived
+    from stocksel.concepts import DURATION, INSTANT
+    row = {k: np.nan for k in list(DURATION) + list(INSTANT)}
+    row.update(revenue=809.8, net_income=110.7, cfo=87.6, capex=3.9, capex_software=11.5,
+               cash=402.2, short_term_investments=11.2, long_term_investments=362.6,
+               convertible_debt=550.0, equity=396.5)
+    p = add_derived(pd.DataFrame([row])).iloc[0]
+    assert abs(p["capex"] - 15.4) < 1e-9 and abs(p["fcf"] - 72.2) < 1e-9
+    assert p["total_debt"] == 550.0
+    assert abs(p["liquid"] - 776.0) < 1e-9 and p["cash"] == 402.2
+    # notes also inside LongTermDebt: not double counted
+    both = add_derived(pd.DataFrame([{**row, "debt_total": 600.0}])).iloc[0]
+    assert both["total_debt"] == 600.0
+    # no software tag -> unchanged PP&E capex; no capex at all stays missing
+    assert add_derived(pd.DataFrame([{**row, "capex_software": np.nan}]))["capex"].iloc[0] == 3.9
+    assert np.isnan(add_derived(pd.DataFrame([{**row, "capex": np.nan, "capex_software": np.nan}]))["capex"].iloc[0])
+
+
+def test_ttm_owner_earnings_include_software_capex():
+    from stocksel import quarterly as Qm
+    assert Qm._oe({"net_income": np.nan, "dna": np.nan, "capex": 4, "capex_software": 11, "cfo": 88, "sbc": 34}) == 39
+
+
+def test_stale_data_and_drawdown_flags():
+    from stocksel import quarterly as Qm
+    today = dt.date(2026, 12, 12)
+    base = {"verdict": "BUY-ZONE", "notes": "", "revenue_cagr_5y": 0.10, "rev_ttm_yoy": 0.10,
+            "oe_ttm_yoy": 0.0, "gm_ttm": 0.7, "gm_median": 0.7, "price": 12.0}
+    df = pd.DataFrame([
+        {**base, "ttm_end": "2025-12-31", "annual_form": "20-F", "year_high": 45.2},  # ODD: stale 20-F
+        {**base, "ttm_end": "2026-07-31", "year_high": 45.2},  # 134 days old, -73%: needs fresher data
+        {**base, "ttm_end": "2026-09-30", "year_high": 45.2},  # -73% but fresh numbers: keep
+        {**base, "ttm_end": "2026-07-31", "year_high": 15.0},  # 134 days old, -20%: fine
+    ])
+    d = Qm.apply_red_flags(df, {}, today=today)
+    assert list(d["verdict"]) == ["WATCH", "WATCH", "BUY-ZONE", "BUY-ZONE"]
+    assert "财务数据陈旧(346天，20-F无季报)" in d.loc[0, "red_flags"]
+    assert "较52周高点" not in d.loc[0, "red_flags"]           # one reason is enough
+    assert "较52周高点-73%" in d.loc[1, "red_flags"]
+    assert d.loc[0, "data_age_days"] == 346 and abs(d.loc[2, "drawdown_52w"] + 0.7345) < 1e-3
+    # no quarterly data: age falls back to the fiscal year end
+    nq = Qm.apply_red_flags(pd.DataFrame([{**base, "ttm_end": None, "fy_end": "2025-12-31"}]), {}, today=today)
+    assert nq.loc[0, "red_flags"] == "无季度数据; 财务数据陈旧(346天)" and nq.loc[0, "verdict"] == "WATCH"
