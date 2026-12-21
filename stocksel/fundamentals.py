@@ -102,12 +102,14 @@ def add_derived(p: pd.DataFrame) -> pd.DataFrame:
     # Owner earnings = NI + D&A - maintenance capex; maintenance capex ~= min(capex, D&A).
     # Working-capital swings are smoothed by using a 3-year average downstream.
     maint = np.minimum(p["capex"].fillna(0), p["dna"].fillna(p["capex"].fillna(0)))
-    # Stock-based compensation is a real cost to owners (dilution, or cash spent on buybacks
-    # to offset it), so it is deducted. Missing SBC (not reported / not cached) counts as 0.
+    # Stock-based compensation is a real cost to owners, but GAAP net income has already
+    # expensed it: deducting it again would double count. Only the fallback that starts from
+    # operating cash flow (which adds SBC back) needs the deduction. Missing SBC counts as 0.
     sbc = p["sbc"].abs() if "sbc" in p else pd.Series(np.nan, index=p.index)
     p["sbc"] = sbc
     oe = p["net_income"] + p["dna"].fillna(0) - maint
-    p["owner_earnings"] = oe.where(p["dna"].notna(), p["fcf"]) - sbc.fillna(0)
+    p["oe_from_fcf"] = p["dna"].isna()
+    p["owner_earnings"] = oe.where(~p["oe_from_fcf"], p["fcf"] - sbc.fillna(0))
     return p
 
 
@@ -162,6 +164,8 @@ def aggregate(p: pd.DataFrame, history_years: int = 10) -> pd.DataFrame:
             "revenue_cagr": _cagr(rev.iloc[0], rev.iloc[-1], n - 1),
             "revenue_cagr_5y": _cagr(rev.iloc[-6], rev.iloc[-1], 5) if n >= 6 else np.nan,
             "oe_3y_avg": oe.tail(3).mean(),
+            # share of the last 3 years whose owner earnings came from the cash-flow fallback
+            "oe_from_fcf": float(g["oe_from_fcf"].tail(3).mean()),
             # for normalised earnings: OE margin over the cycle vs the last 3 years
             **_oe_margins(oe, rev),
             "oe_cagr": _cagr(oe.head(3).mean(), oe.tail(3).mean(), n - 3) if n >= 6 else np.nan,

@@ -49,6 +49,12 @@ min_earnings_yield_spread = 0.0      # owner-earnings yield must beat 10y Treasu
 fetch_treasury = true                # from FRED DGS10; falls back to the value below
 treasury_10y = 0.042
 
+# notes only, never change the verdict (shown for non-EXPENSIVE names)
+capex_to_dna_note = 1.5              # TTM capex above this x D&A: also show P/IV on TTM (FCF - SBC)
+acquisition_to_cfo_note = 0.20       # TTM acquisitions above this share of operating cash flow
+lease_to_mcap_note = 0.25            # operating lease liabilities above this share of market cap
+deposits_to_cash_note = 0.25         # customer deposits / deferred revenue above this share of cash
+
 [redflags]                           # recent trend from 10-Q (TTM); any flag downgrades BUY-ZONE to WATCH
 enabled = true
 revenue_ttm_yoy_min = 0.0            # TTM revenue shrinking year over year

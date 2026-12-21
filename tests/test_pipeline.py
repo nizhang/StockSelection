@@ -109,7 +109,9 @@ def test_end_to_end(tmp_path):
 
     import tomllib
     from pathlib import Path
-    cfg = tomllib.loads((Path(__file__).parents[1] / "config.toml").read_text(encoding="utf-8"))
+    root = Path(__file__).parents[1]                # a fresh clone has no config.toml (git-ignored)
+    cfg_path = next(p for p in (root / "config.toml", root / "config.example.toml") if p.exists())
+    cfg = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
     cfg["sec"]["cache_dir"] = str(cache)
     args = types.SimpleNamespace(offline=True, tickers=None, no_market=True, analysts=False,
                                  prices=str(prices), out=str(tmp_path / "out"))
@@ -298,16 +300,18 @@ def test_expected_return_net_cash_above_market_cap():
     assert V.implied_return(1e9, -1.0, 0.05, 0.025) != V.implied_return(1e9, -1.0, 0.05, 0.025)  # NaN
 
 
-def test_owner_earnings_deduct_sbc_and_liquid_cash():
+def test_owner_earnings_sbc_not_double_counted_and_liquid_cash():
     from stocksel.fundamentals import add_derived
     from stocksel.concepts import DURATION, INSTANT
     row = {k: np.nan for k in list(DURATION) + list(INSTANT)}
     row.update(revenue=1000.0, net_income=100.0, dna=30.0, capex=50.0, cfo=140.0, sbc=20.0,
                cash=40.0, short_term_investments=60.0, equity=500.0)
     p = add_derived(pd.DataFrame([row]))
-    assert p["owner_earnings"].iloc[0] == 100 + 30 - 30 - 20      # NI + D&A - min(capex, D&A) - SBC
+    assert p["owner_earnings"].iloc[0] == 100 + 30 - 30          # NI (already after SBC) + D&A - min(capex, D&A)
+    p1 = add_derived(pd.DataFrame([{**row, "dna": np.nan}]))
+    assert p1["owner_earnings"].iloc[0] == 140 - 50 - 20          # cash-flow fallback adds SBC back: deduct it
     assert p["liquid"].iloc[0] == 100 and p["cash"].iloc[0] == 40  # ROIC still uses plain cash
-    # no SBC reported -> nothing deducted
+    # no SBC reported -> same result
     p2 = add_derived(pd.DataFrame([{**row, "sbc": np.nan}]))
     assert p2["owner_earnings"].iloc[0] == 100
 
@@ -322,9 +326,9 @@ def test_net_cash_uses_liquid_and_ttm_growth_caps_base():
     assert d["growth_bull"] > d["growth_assumed"]                 # bull still sees the 12% history
 
 
-def test_ttm_owner_earnings_deduct_sbc():
+def test_ttm_owner_earnings_sbc():
     from stocksel import quarterly as Qm
-    assert Qm._oe({"net_income": 100, "dna": 30, "capex": -50, "cfo": 140, "sbc": 20}) == 80
+    assert Qm._oe({"net_income": 100, "dna": 30, "capex": -50, "cfo": 140, "sbc": 20}) == 100
     assert Qm._oe({"net_income": np.nan, "dna": np.nan, "capex": 50, "cfo": 140, "sbc": 20}) == 70
 
 
@@ -390,7 +394,10 @@ def test_missing_sbc_is_estimated_from_dilution():
     d = V.value(pd.DataFrame([co]), VCFG, 0.05).iloc[0]
     est = ((1.0344) ** 0.2 - 1) * 2.046e9
     assert d["sbc_estimated"] and abs(d["sbc_3y_avg"] - est) < 1
-    assert abs(d["oe_3y_avg"] - (0.16 * 1.3e9 - est)) < 1 and "SBC为估算" in d["notes"]
+    # net income basis: equity pay is already expensed, so the estimate is only a note
+    assert abs(d["oe_3y_avg"] - 0.16 * 1.3e9) < 1 and "已含于净利润" in d["notes"]
+    f = V.value(pd.DataFrame([{**co, "oe_from_fcf": 1.0}]), VCFG, 0.05).iloc[0]
+    assert abs(f["oe_3y_avg"] - (0.16 * 1.3e9 - est)) < 1 and "已从现金流口径扣除" in f["notes"]
     # reported SBC is left alone; shrinking share count -> no estimate
     d2 = V.value(pd.DataFrame([{**co, "sbc_3y_avg": 5e6}, {**co, "share_change_5y": -0.05}]), VCFG, 0.05)
     assert not d2["sbc_estimated"].any() and d2["sbc_3y_avg"].iloc[0] == 5e6
@@ -520,3 +527,68 @@ def test_profile_fetch_and_report_payload(tmp_path, monkeypatch):
     assert p["2"]["zh"] is None and p["2"]["en"] == "BBB makes things." and not p["2"]["stale"]
     assert p["3"]["en"] is None and p["3"]["filing"]["form"] == "10-K"
     assert len(logs) == 1 and "bad.json" in logs[0]
+
+
+def _bs(**tags):
+    """companyfacts balance sheet: tag -> {end: value}"""
+    return {"facts": {"us-gaap": {t: {"units": {"USD": [
+        {"end": e, "val": v, "filed": e} for e, v in vals.items()]}} for t, vals in tags.items()}}}
+
+
+def test_latest_balance():
+    from stocksel import quarterly as Qm
+    fy, q = pd.Timestamp("2026-04-25"), pd.Timestamp("2026-10-24")
+    F0, Q0 = "2026-04-25", "2026-10-24"
+    cf = _bs(CashAndCashEquivalentsAtCarryingValue={F0: 303.0, Q0: 247.0},
+             AvailableForSaleSecuritiesDebtSecuritiesCurrent={F0: 5.0, Q0: 4.0},
+             OperatingLeaseLiabilityCurrent={Q0: 91.0}, OperatingLeaseLiabilityNoncurrent={Q0: 448.0},
+             ContractWithCustomerLiabilityCurrent={Q0: 85.0})
+    b = Qm.latest_balance(cf, q, fy)
+    assert (b["liquid_latest"], b["debt_latest"], b["bs_note"]) == (251.0, 0.0, "")
+    assert str(b["bs_end"]) == Q0 and b["lease_liability"] == 539.0 and b["customer_deposits"] == 85.0
+    # no 10-Q after the annual report, or no cash in it -> caller keeps the annual numbers
+    assert "liquid_latest" not in Qm.latest_balance(cf, fy, fy)
+    assert "liquid_latest" not in Qm.latest_balance(_bs(CashAndCashEquivalentsAtCarryingValue={F0: 1.0}), q, fy)
+    # current + noncurrent debt; convertible notes via max(); short-term borrowings on top
+    cash = {F0: 100.0, Q0: 100.0}
+    b = Qm.latest_balance(_bs(CashAndCashEquivalentsAtCarryingValue=cash, LongTermDebtNoncurrent={Q0: 60.0},
+                              LongTermDebtCurrent={Q0: 10.0}, ConvertibleNotesPayable={Q0: 90.0},
+                              ShortTermBorrowings={Q0: 5.0}), q, fy)
+    assert b["debt_latest"] == 95.0
+    # gaps: long-term debt missing from the 10-Q keeps the annual figure, investments count as 0
+    b = Qm.latest_balance(_bs(CashAndCashEquivalentsAtCarryingValue=cash, LongTermDebt={F0: 80.0},
+                              LongTermDebtCurrent={Q0: 10.0}, ShortTermInvestments={F0: 50.0}), q, fy)
+    assert b["debt_latest"] == 80.0 and b["liquid_latest"] == 100.0
+    assert "沿用年报" in b["bs_note"] and "短期投资" in b["bs_note"]
+
+
+def test_instants_prefer_first_tag_then_latest_filing():
+    from stocksel import quarterly as Qm
+    cf = _bs(CashAndCashEquivalentsAtCarryingValue={"2026-06-30": 10.0},
+             CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents={"2026-06-30": 12.0})
+    cf["facts"]["us-gaap"]["CashAndCashEquivalentsAtCarryingValue"]["units"]["USD"].append(
+        {"end": "2026-06-30", "val": 11.0, "filed": "2026-09-30"})
+    assert Qm._instants(cf, "cash") == {pd.Timestamp("2026-06-30"): 11.0}
+
+
+def test_net_cash_prefers_latest_quarter():
+    co = {**_co(0.05, 0.10, 0.10), "market_cap": 1e9, "liquid": 3e8, "total_debt": 1e8}
+    d = V.value(pd.DataFrame([{**co, "liquid_latest": 2e8, "debt_latest": 0.0},
+                              {**co, "liquid_latest": np.nan, "debt_latest": np.nan}]), VCFG, 0.04)
+    assert list(d["net_cash"]) == [2e8, 2e8]
+    d = V.value(pd.DataFrame([{**co, "liquid_latest": 1e8, "debt_latest": 1.5e8}]), VCFG, 0.04)
+    assert d["net_cash"].iloc[0] == -5e7
+
+
+def test_context_notes_never_change_the_verdict():
+    co = {**_co(0.05, 0.10, 0.10), "market_cap": 0.6 * _iv(1e8, 0.05), "liquid": 0.0}
+    heavy = {"cfo_ttm": 1.6e8, "capex_ttm": 9e7, "dna_ttm": 5e7, "sbc_ttm": 1e7, "acquisitions_ttm": 1e8,
+             "lease_liability": 6e8, "customer_deposits": 1e6, "liquid_latest": 1e6, "debt_latest": 1e6}
+    d = V.value(pd.DataFrame([co, {**co, **heavy}, {**co, **heavy, "cfo_ttm": 5e7},
+                              {**co, **heavy, "market_cap": 9e9}]), VCFG, 0.04)
+    assert list(d["verdict"]) == ["BUY-ZONE"] * 3 + ["EXPENSIVE"]
+    assert abs(d["price_to_value_fcf"].iloc[1] - co["market_cap"] / _iv(6e7, 0.05)) < 1e-9
+    n = list(d["notes"])
+    assert n[0] == "" and all(t in n[1] for t in ("折旧的1.8倍", "P/IV 1.00", "收购支出", "租赁负债", "客户预付款"))
+    assert "自由现金流−SBC为负" in n[2]
+    assert "折旧" not in n[3]                                     # EXPENSIVE: no clutter

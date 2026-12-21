@@ -9,14 +9,18 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from .concepts import DURATION
+from .concepts import ACQUISITIONS, DURATION, EXTRA_INSTANT, INSTANT
 from .sec_client import SecClient
 
 FACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json"
 KEYS = ["revenue", "cost_of_revenue", "gross_profit", "operating_income", "net_income", "cfo",
         "capex", "capex_software", "dna", "sbc"]
-CACHE_DIR = "companyfacts_v4"   # bump when KEYS change: cached files are trimmed to KEYS
-_TAGS = {(tax, tag) for k in KEYS for tax, tag, _ in DURATION[k]}
+CONCEPTS = {**{k: DURATION[k] for k in KEYS}, "acquisitions": ACQUISITIONS}
+BS_KEYS = ["cash", "short_term_investments", "long_term_investments", "debt_total", "debt_noncurrent",
+           "debt_current", "short_term_debt", "convertible_debt"]
+BS_CONCEPTS = {**{k: INSTANT[k] for k in BS_KEYS}, **EXTRA_INSTANT}
+CACHE_DIR = "companyfacts_v5"   # bump when the concepts change: cached files are trimmed to them
+_TAGS = {(tax, tag) for d in (CONCEPTS, BS_CONCEPTS) for tags in d.values() for tax, tag, _ in tags}
 
 DAY = pd.Timedelta(days=1)
 REDFLAG_DEFAULTS = {"enabled": True, "growth_cap": 0.12, "revenue_ttm_yoy_min": 0.0, "growth_gap_max": 0.05,
@@ -37,7 +41,7 @@ def _trim(cf: dict) -> dict:
 def _facts(cf: dict, key: str) -> pd.DataFrame:
     """Duration facts for one key, merged over fallback tags (earlier tag wins per period)."""
     rows = []
-    for prio, (tax, tag, unit) in enumerate(DURATION[key]):
+    for prio, (tax, tag, unit) in enumerate(CONCEPTS[key]):
         for f in (((cf.get("facts") or {}).get(tax) or {}).get(tag) or {}).get("units", {}).get(unit, []):
             if f.get("start") and f.get("end") and f.get("val") is not None:
                 rows.append((prio, f["start"], f["end"], float(f["val"]), f.get("filed", "")))
@@ -50,6 +54,67 @@ def _facts(cf: dict, key: str) -> pd.DataFrame:
             .drop_duplicates(["start", "end"]))
     df["dur"] = (df["end"] - df["start"]).dt.days
     return df[["start", "end", "val", "dur"]].reset_index(drop=True)
+
+
+def _instants(cf: dict, key: str) -> dict:
+    """Balance-sheet facts for one key: {period end: value}. Earlier tag wins, then latest filing."""
+    best = {}
+    for prio, (tax, tag, unit) in enumerate(BS_CONCEPTS[key]):
+        for f in (((cf.get("facts") or {}).get(tax) or {}).get(tag) or {}).get("units", {}).get(unit, []):
+            if f.get("end") and not f.get("start") and f.get("val") is not None:
+                end, rank = pd.Timestamp(f["end"]), (-prio, f.get("filed", ""))
+                if end not in best or rank > best[end][0]:
+                    best[end] = (rank, float(f["val"]))
+    return {e: v for e, (_, v) in best.items()}
+
+
+def latest_balance(cf: dict, end, fy_end) -> dict:
+    """Cash, investments and debt at the latest quarter end, for the net cash used in valuation
+    (the annual frames can be almost a year old). Returns {} when there is no 10-Q after the
+    last fiscal year end or it has no cash figure: the caller then keeps the annual numbers.
+
+    Gaps are resolved conservatively: investments not reported in the 10-Q count as 0 (they may
+    have been sold); long-term debt that disappears from the 10-Q keeps its year-end value."""
+    inst = {k: _instants(cf, k) for k in BS_CONCEPTS}
+
+    def at(key, when):
+        if when is None:
+            return np.nan
+        hits = [(abs((e - when).days), v) for e, v in inst[key].items() if abs((e - when).days) <= 5]
+        return min(hits)[1] if hits else np.nan
+    z = lambda x: 0.0 if x != x else x
+
+    def debt(when):
+        """Same definition as fundamentals.add_derived; second value: any long-term tag reported?"""
+        total, nonc, conv = (at(k, when) for k in ("debt_total", "debt_noncurrent", "convertible_debt"))
+        d = total if total == total else z(nonc) + z(at("debt_current", when))
+        return max(d, z(conv)) + z(at("short_term_debt", when)), any(x == x for x in (total, nonc, conv))
+
+    def lease(when):
+        t = at("lease_total", when)
+        parts = [at("lease_current", when), at("lease_noncurrent", when)]
+        return t if t == t else (sum(map(z, parts)) if any(p == p for p in parts) else np.nan)
+
+    first = lambda *xs: next((x for x in xs if x == x), np.nan)
+    out = {"lease_liability": first(lease(end), lease(fy_end)),
+           "customer_deposits": first(at("customer_deposits", end), at("customer_deposits", fy_end))}
+    cash = at("cash", end)
+    if fy_end is None or (end - fy_end).days <= 15 or cash != cash:
+        return out
+    notes = []
+    inv = 0.0
+    for k in ("short_term_investments", "long_term_investments"):
+        v = at(k, end)
+        if v != v and z(at(k, fy_end)) > 0.05 * (cash + z(at(k, fy_end))):
+            notes.append(("短期" if k.startswith("short") else "长期") + "投资最新季报未披露, 按0计")
+        inv += z(v)
+    d, has_lt = debt(end)
+    d_fy, had_lt = debt(fy_end)
+    if had_lt and not has_lt and d_fy > d:
+        d = d_fy
+        notes.append("债务最新季报未披露, 沿用年报")
+    return {**out, "bs_end": end.date(), "liquid_latest": cash + inv, "debt_latest": d,
+            "bs_note": "; ".join(notes)}
 
 
 def _near(f: pd.DataFrame, end, tol_days: int) -> pd.DataFrame:
@@ -142,18 +207,19 @@ def _prev_end(f: pd.DataFrame, end):
 
 
 def _oe(ttm: dict) -> float:
-    """Same owner-earnings definition as fundamentals.add_derived (SBC deducted)."""
+    """Same owner-earnings definition as fundamentals.add_derived: SBC is deducted only when
+    starting from operating cash flow (net income has already expensed it)."""
     ni, dna, capex, cfo, sbc = (ttm.get(k, np.nan) for k in ("net_income", "dna", "capex", "cfo", "sbc"))
     sw = ttm.get("capex_software", np.nan)
     capex = (abs(capex) if capex == capex else 0.0) + (abs(sw) if sw == sw else 0.0)
     sbc = abs(sbc) if sbc == sbc else 0.0
     if dna == dna and ni == ni:
-        return ni + dna - min(capex, dna) - sbc
+        return ni + dna - min(capex, dna)
     return cfo - capex - sbc if cfo == cfo else np.nan
 
 
 def company_ttm(cf: dict) -> dict:
-    facts = {k: _facts(cf, k) for k in KEYS}
+    facts = {k: _facts(cf, k) for k in CONCEPTS}
     anchor = facts["revenue"] if not facts["revenue"].empty else facts["net_income"]
     if anchor.empty:
         return {}
@@ -176,6 +242,14 @@ def company_ttm(cf: dict) -> dict:
         return a / b - 1 if (a == a and b == b and b > 0) else np.nan
 
     oe_now, oe_prev = _oe(now), _oe(before)
+    # same 12 months, for the cash cross-check and the notes in valuation.py
+    z = lambda x: 0.0 if x != x else abs(x)
+    capex = z(now["capex"]) + z(now["capex_software"])
+    annual = anchor[(anchor["end"] <= end + 3 * DAY) & anchor["dur"].between(350, 380)]
+    fy_end = pd.Timestamp(annual["end"].max()) if not annual.empty else None
+    acq = now["acquisitions"]
+    if acq != acq and fy_end is not None and not facts["acquisitions"].empty:
+        acq = ttm_at(facts["acquisitions"], fy_end)   # no 10-Q figures to roll forward: last fiscal year
     # latest single quarter vs the same quarter a year earlier: reacts faster than TTM
     rev_f = facts["revenue"]
     q_now = quarter_at(rev_f, end) if not rev_f.empty else np.nan
@@ -186,7 +260,10 @@ def company_ttm(cf: dict) -> dict:
             "rev_ttm_yoy": yoy(now["revenue"], before["revenue"]),
             "rev_q": q_now, "rev_q_yoy": yoy(q_now, q_prev),
             "ni_ttm": now["net_income"], "oe_ttm": oe_now, "oe_ttm_yoy": yoy(oe_now, oe_prev),
-            "gm_ttm": gm(now), "gm_ttm_prev": gm(before)}
+            "gm_ttm": gm(now), "gm_ttm_prev": gm(before),
+            "cfo_ttm": now["cfo"], "capex_ttm": capex, "dna_ttm": now["dna"], "acquisitions_ttm": acq,
+            "sbc_ttm": now["sbc"],
+            **latest_balance(cf, end, fy_end)}
 
 
 def ttm_metrics(client: SecClient, ciks, max_age_days: float = 7, log=print) -> pd.DataFrame:
@@ -203,7 +280,9 @@ def ttm_metrics(client: SecClient, ciks, max_age_days: float = 7, log=print) -> 
         rows.append({"cik": cik, **(company_ttm(cf) if cf else {})})
         if i % 25 == 0:
             log(f"  {i}/{len(ciks)}  (downloaded {client.n_fetched})")
-    cols = ["cik", "one_off_hint", "ttm_end", "rev_ttm", "rev_ttm_yoy", "rev_q", "rev_q_yoy", "ni_ttm", "oe_ttm", "oe_ttm_yoy", "gm_ttm", "gm_ttm_prev"]
+    cols = ["cik", "one_off_hint", "ttm_end", "rev_ttm", "rev_ttm_yoy", "rev_q", "rev_q_yoy", "ni_ttm", "oe_ttm", "oe_ttm_yoy", "gm_ttm", "gm_ttm_prev",
+            "cfo_ttm", "capex_ttm", "dna_ttm", "acquisitions_ttm", "sbc_ttm", "bs_end", "liquid_latest",
+            "debt_latest", "bs_note", "lease_liability", "customer_deposits"]
     return pd.DataFrame(rows).reindex(columns=cols)
 
 

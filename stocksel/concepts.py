@@ -51,7 +51,8 @@ DURATION = {
         ("us-gaap", "WeightedAverageNumberOfSharesOutstandingBasic", "shares"),
     ],
     "buybacks": [("us-gaap", "PaymentsForRepurchaseOfCommonStock", "USD")],
-    # stock-based compensation (cash-flow add-back): a real cost, deducted from owner earnings
+    # stock-based compensation (cash-flow add-back). Already expensed in net income, so it is
+    # deducted only where owner earnings start from operating cash flow (which adds it back)
     "sbc": [
         ("us-gaap", "ShareBasedCompensation", "USD"),
         ("us-gaap", "AllocatedShareBasedCompensationExpense", "USD"),
@@ -111,5 +112,22 @@ INSTANT = {
         ("us-gaap", "AvailableForSaleSecuritiesDebtSecuritiesNoncurrent", "USD"),
         ("us-gaap", "MarketableSecuritiesNoncurrent", "USD"),
         ("us-gaap", "HeldToMaturitySecuritiesNoncurrent", "USD"),
+    ],
+}
+
+# Read only from companyfacts (candidates), never as frames: used for notes, not for scoring
+ACQUISITIONS = [
+    ("us-gaap", "PaymentsToAcquireBusinessesNetOfCashAcquired", "USD"),
+    ("us-gaap", "PaymentsToAcquireBusinessesGross", "USD"),
+]
+EXTRA_INSTANT = {
+    "lease_total": [("us-gaap", "OperatingLeaseLiability", "USD")],
+    "lease_current": [("us-gaap", "OperatingLeaseLiabilityCurrent", "USD")],
+    "lease_noncurrent": [("us-gaap", "OperatingLeaseLiabilityNoncurrent", "USD")],
+    "customer_deposits": [
+        ("us-gaap", "ContractWithCustomerLiabilityCurrent", "USD"),
+        ("us-gaap", "ContractWithCustomerLiability", "USD"),
+        ("us-gaap", "DeferredRevenueCurrent", "USD"),
+        ("us-gaap", "CustomerDepositsCurrent", "USD"),
     ],
 }

@@ -46,9 +46,14 @@ def intrinsic_value_fade(oe0, g0, r, gt, years=10):
 
 
 def net_cash(df: pd.DataFrame) -> np.ndarray:
-    """Cash + short-term investments - debt (falls back to plain cash for older outputs)."""
+    """Cash + investments - debt, from the latest 10-Q when available (liquid_latest and
+    debt_latest always come as a pair), else the last annual report."""
     liquid = df["liquid"].fillna(df["cash"]) if "liquid" in df else df["cash"]
-    return (liquid.fillna(0) - df["total_debt"].fillna(0)).to_numpy(dtype=float)
+    debt = df["total_debt"]
+    if "liquid_latest" in df and "debt_latest" in df:
+        q = df["liquid_latest"].notna() & df["debt_latest"].notna()
+        liquid, debt = df["liquid_latest"].where(q, liquid), df["debt_latest"].where(q, debt)
+    return (liquid.fillna(0) - debt.fillna(0)).to_numpy(dtype=float)
 
 
 def growth_candidates(row) -> list[float]:
@@ -169,8 +174,9 @@ VERDICTS = ["BUY-ZONE", "VALUE-TRAP?", "CYCLICAL-PEAK?", "WATCH", "EXPENSIVE", "
 
 def estimate_missing_sbc(df: pd.DataFrame) -> pd.DataFrame:
     """When no SBC is reported but the share count grows, assume the dilution is equity pay:
-    SBC ~ annual share growth x market cap. Deducted from owner earnings (3y avg and the
-    normalised figure, via the margin). Marked in `sbc_estimated`."""
+    SBC ~ annual share growth x market cap. Marked in `sbc_estimated`. Deducted from owner
+    earnings only for the years that used the cash-flow fallback (`oe_from_fcf`): net income
+    has already expensed equity pay, reported separately or not."""
     df = df.copy()
     sbc = df["sbc_3y_avg"] if "sbc_3y_avg" in df else pd.Series(np.nan, index=df.index)
     ch = df["share_change_5y"] if "share_change_5y" in df else pd.Series(np.nan, index=df.index)
@@ -179,6 +185,7 @@ def estimate_missing_sbc(df: pd.DataFrame) -> pd.DataFrame:
     est = (growth * df["market_cap"]).where((sbc.isna() | (sbc <= 0)) & (ch > 0.002))
     df["sbc_estimated"] = est.notna()
     df["sbc_3y_avg"] = sbc.where(~df["sbc_estimated"], est)
+    est = est * (df["oe_from_fcf"].fillna(0) if "oe_from_fcf" in df else 0.0)
     rev = df["revenue"].where(df["revenue"] > 0) if "revenue" in df else np.nan
     df["oe_3y_avg"] = df["oe_3y_avg"] - est.fillna(0)
     if "oe_margin_median" in df:
@@ -200,6 +207,47 @@ def shareholder_yield(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def cash_flow_check(df: pd.DataFrame, vcfg: dict, nc: np.ndarray) -> pd.DataFrame:
+    """Cross-check for heavy investors: owner earnings charge capex only up to D&A, so when
+    capex runs far above D&A also value TTM (FCF - SBC) with the base-case growth."""
+    df = df.copy()
+    col = lambda k: df[k].astype(float) if k in df else pd.Series(np.nan, index=df.index)
+    df["capex_to_dna"] = col("capex_ttm") / col("dna_ttm").where(col("dna_ttm") > 0)
+    sbc = col("sbc_ttm").abs().fillna(col("sbc_3y_avg")).fillna(0)     # no 10-Q figure: 3y average or estimate
+    fcf = df["fcf_sbc_ttm"] = col("cfo_ttm") - col("capex_ttm").fillna(0) - sbc
+    iv = np.array([intrinsic_value_fade(f, g, vcfg["discount_rate"], terminal_for(g, vcfg["terminal_growth"]),
+                                        vcfg["dcf_years"]) if f > 0 else np.nan
+                   for f, g in zip(fcf, df["growth_assumed"])], dtype=float) + nc
+    df["price_to_value_fcf"] = np.where(iv > 0, df["market_cap"] / np.where(iv > 0, iv, 1), np.nan)
+    df["fcf_sbc_negative"] = (fcf <= 0).to_numpy()
+    return df
+
+
+def context_notes(row, vcfg: dict) -> list[str]:
+    """Things to check by hand. They never change the verdict."""
+    out = []
+    num = lambda k: row.get(k) if row.get(k) is not None and row.get(k) == row.get(k) else None
+    ratio, piv = num("capex_to_dna"), num("price_to_value_fcf")
+    if ratio is not None and ratio > vcfg.get("capex_to_dna_note", 1.5):
+        if row.get("fcf_sbc_negative"):
+            out.append(f"资本开支为折旧的{ratio:.1f}倍, 自由现金流−SBC为负")
+        elif piv is not None:
+            out.append(f"资本开支为折旧的{ratio:.1f}倍, 按自由现金流−SBC估 P/IV {piv:.2f}")
+    acq, cfo = num("acquisitions_ttm"), num("cfo_ttm")
+    if acq is not None and cfo is not None and cfo > 0 and acq / cfo > vcfg.get("acquisition_to_cfo_note", 0.20):
+        out.append(f"收购支出占经营现金流{acq / cfo:.0%}, 查同店/有机增长")
+    lease, dep, mc, liq = num("lease_liability"), num("customer_deposits"), num("market_cap"), num("liquid_latest")
+    if liq is None:
+        liq = num("liquid")
+    if lease is not None and mc is not None and mc > 0 and lease / mc > vcfg.get("lease_to_mcap_note", 0.25):
+        out.append(f"经营租赁负债${lease / 1e6:,.0f}M(市值的{lease / mc:.0%}), 未计入债务")
+    if dep is not None and liq is not None and liq > 0 and dep / liq > vcfg.get("deposits_to_cash_note", 0.25):
+        out.append(f"客户预付款/递延收入${dep / 1e6:,.0f}M(现金的{dep / liq:.0%})")
+    if isinstance(row.get("bs_note"), str) and row["bs_note"]:
+        out.append(row["bs_note"])
+    return out
+
+
 def value(df: pd.DataFrame, vcfg: dict, treasury: float) -> pd.DataFrame:
     df = shareholder_yield(estimate_missing_sbc(df.copy()))
     r, gt, n = vcfg["discount_rate"], vcfg["terminal_growth"], vcfg["dcf_years"]
@@ -210,6 +258,7 @@ def value(df: pd.DataFrame, vcfg: dict, treasury: float) -> pd.DataFrame:
     buy_max = 1 - vcfg["margin_of_safety"]
 
     nc = net_cash(df)
+    df["net_cash"] = nc
     mcap = df["market_cap"].to_numpy(dtype=float)
     op_value = mcap - nc                # value the operations: market cap minus net cash
 
@@ -234,6 +283,8 @@ def value(df: pd.DataFrame, vcfg: dict, treasury: float) -> pd.DataFrame:
     g_bull = np.array([min(max(max(growth_candidates(row), default=0.0), g + dg), cap)
                        for row, g in zip(rows, g_base)])
     df["growth_assumed"], df["growth_bear"], df["growth_bull"] = g_base, g_bear, g_bull
+
+    df = cash_flow_check(df, vcfg, nc)
 
     def ivs(oe, g, rate):
         return np.array([intrinsic_value_fade(o, gg, rate, terminal_for(gg, gt), n)
@@ -279,7 +330,8 @@ def value(df: pd.DataFrame, vcfg: dict, treasury: float) -> pd.DataFrame:
         if row.get("share_splits_adjusted", 0) > 0:
             out.append("股数已按拆股调整")
         if row.get("sbc_estimated"):
-            out.append(f"SBC为估算(股本年增{(1 + row['share_change_5y']) ** 0.2 - 1:.1%}, 约${row['sbc_3y_avg'] / 1e6:,.0f}M)")
+            how = "已从现金流口径扣除" if row.get("oe_from_fcf", 0) > 0 else "已含于净利润, 未另扣"
+            out.append(f"SBC为估算(股本年增{(1 + row['share_change_5y']) ** 0.2 - 1:.1%}, 约${row['sbc_3y_avg'] / 1e6:,.0f}M, {how})")
         if row.get("ni_scale_fixed", 0) > 0:
             out.append(f"净利润单位已修正({int(row['ni_scale_fixed'])}年, SEC数据缺比例)")
         if pk:
@@ -288,6 +340,8 @@ def value(df: pd.DataFrame, vcfg: dict, treasury: float) -> pd.DataFrame:
             out.append(f"历史在萎缩(保守增长 {row['growth_assumed']:.1%})")
         if chp and not rob:
             out.append("悲观情形不便宜")
+        if row["verdict"] not in ("EXPENSIVE", "NO PRICE"):   # only where a decision is near
+            out.extend(context_notes(row, vcfg))
         return "; ".join(out)
     recs = df.to_dict("records")
     op_safe = np.where(np.isnan(op_value), 1, op_value)

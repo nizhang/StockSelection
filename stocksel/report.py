@@ -32,6 +32,7 @@ CAND_COLS = [
     "price_to_value_bear", "price_to_value_bull",
     "ttm_end", "rev_ttm", "rev_ttm_yoy", "rev_q", "rev_q_yoy", "next_earnings", "days_to_earnings", "ni_ttm", "oe_ttm", "oe_ttm_yoy", "gm_ttm",
     "red_flags", "n_red_flags", "downgraded",
+    "net_cash", "bs_end", "oe_from_fcf", "capex_to_dna", "price_to_value_fcf", "fcf_sbc_ttm",
     "expected_return", "price_buy", "price_fair", "price_trim1", "price_trim2", "price_exit",
     "price_zone", "reward_risk", "trim_return", "exit_return",
 ]
@@ -520,7 +521,8 @@ function showDetail(cik, scroll) {
     ${r.n_red_flags ? `<div class="flags">⚑ 红旗：${esc(r.red_flags)}</div>` : ""}
     <div class="ttm">${r.ttm_end ? `TTM 截至 ${esc(r.ttm_end)}：营收 ${fmt(r.rev_ttm, "bn$")} (${fmt(r.rev_ttm_yoy, "pct1")} yoy) · ` +
       `最新单季营收 ${fmt(r.rev_q, "bn$")} (${fmt(r.rev_q_yoy, "pct1")} yoy) · ` +
-      `股东盈余 ${fmt(r.oe_ttm, "bn$")} (${fmt(r.oe_ttm_yoy, "pct1")} yoy) · 毛利率 ${fmt(r.gm_ttm, "pct1")}` : "没有季度数据（外国公司只有年报，或 10-Q 数据不全）"}</div>
+      `股东盈余 ${fmt(r.oe_ttm, "bn$")} (${fmt(r.oe_ttm_yoy, "pct1")} yoy) · 毛利率 ${fmt(r.gm_ttm, "pct1")}` +
+      `${isNum(r.fcf_sbc_ttm) ? ` · 自由现金流−SBC ${fmt(r.fcf_sbc_ttm, "bn$")}（P/IV ${fmt(r.price_to_value_fcf, "x")}，资本开支/折旧 ${fmt(r.capex_to_dna, "x")}）` : ""}` : "没有季度数据（外国公司只有年报，或 10-Q 数据不全）"}</div>
     ${profileHtml(cik)}
     <div class="chips">${D.checks.map(c => checkChip(r, c)).join("")}</div>
     <div class="row">
@@ -602,8 +604,8 @@ function showDetail(cik, scroll) {
           text:`增长 bear/base/bull ${pct(r.growth_bear)} / ${pct(r.growth_assumed)} / ${pct(r.growth_bull)} · 隐含 ${pct(r.implied_growth)}` +
                `<br>OE 3年均 ${fmt(r.oe_3y_avg, "bn$")} · 正常化 ${fmt(r.oe_normalized, "bn$")} → 估值用 ${fmt(r.oe_base, "bn$")}` +
                `<br>OE yield ${pct(r.earnings_yield)} vs 10y ${T != null ? (T*100).toFixed(2) + "%" : "?"}` +
-               ` · 净现金(含短期投资) ${fmt((r.liquid ?? r.cash ?? 0) - (r.total_debt ?? 0), "bn$")}` +
-               `<br>SBC 3年均 ${fmt(r.sbc_3y_avg, "bn$")}（${r.sbc_estimated ? "按股本稀释估算，" : ""}已从OE扣除）`}]}, PCFG);
+               ` · 净现金(含短期投资) ${fmt(r.net_cash ?? ((r.liquid ?? r.cash ?? 0) - (r.total_debt ?? 0)), "bn$")}${r.bs_end ? `（${esc(r.bs_end)} 季报）` : "（年报）"}` +
+               `<br>SBC 3年均 ${fmt(r.sbc_3y_avg, "bn$")}（${r.sbc_estimated ? "按股本稀释估算，" : ""}${r.net_cash == null || r.oe_from_fcf > 0 ? "已从OE扣除" : "已含于净利润，不重复扣"}）`}]}, PCFG);
   } else {
     Plotly.newPlot("dVal", [], noData("无法估值（缺市值或股东盈余≤0）"), PCFG);
   }
