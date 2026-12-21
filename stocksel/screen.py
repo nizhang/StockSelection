@@ -8,6 +8,7 @@ import pandas as pd
 
 from . import fundamentals as F
 from . import market as M
+from . import profile as P
 from . import quarterly as Q
 from . import report as R
 from . import valuation as V
@@ -110,6 +111,11 @@ def run(cfg: dict, args, log=print) -> Path:
     (out / "summary.md").write_text(_summary(agg, keep, cfg, treasury), encoding="utf-8")
     F.yearly(panel, keep["cik"], ucfg["history_years"]).to_csv(out / "history.csv", index=False)
     R.write_meta(out, agg, treasury)
+    if not args.no_market:
+        try:
+            P.fetch(info_client, out, keep, cfg.get("profile"), log=log)
+        except Exception as e:  # noqa: BLE001  (profiles are optional: still build the report)
+            log(f"[profile] skipped: {e}")
     R.build_report(out, cfg, log)
     log(f"[done] {out.resolve()}")
     return out

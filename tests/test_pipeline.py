@@ -466,3 +466,57 @@ def test_stale_data_and_drawdown_flags():
     # no quarterly data: age falls back to the fiscal year end
     nq = Qm.apply_red_flags(pd.DataFrame([{**base, "ttm_end": None, "fy_end": "2025-12-31"}]), {}, today=today)
     assert nq.loc[0, "red_flags"] == "无季度数据; 财务数据陈旧(346天)" and nq.loc[0, "verdict"] == "WATCH"
+
+
+def _filing_html(kind="10-K"):
+    n, title, end = ("1", "Business", "1A") if kind == "10-K" else ("4", "Information on the Company", "5")
+    body = "".join(f"<p>We sell widgets &amp; service plans, paragraph {i}.</p>" for i in range(80))
+    return (f"<html><head><title>x</title></head><body><ix:header><p>Item {n}. {title}</p>HIDDEN</ix:header>"
+            f"<table><tr><td>Item {n}.</td><td>{title}</td><td>4</td></tr><tr><td>Item {end}.</td><td>Other</td><td>9</td></tr></table>"
+            f"<div><span>Item {n}.</span> <span>{title}</span></div>{body}"
+            "<p>As described in Item 1A below, results vary.</p><p>LAST BUSINESS LINE</p>"
+            f"<p>ITEM {end}. Risk Factors</p>" + "<p>Demand may fall.</p>" * 150 + "<p>Item 2. Properties</p>"
+            "<p>Net sales by product category:</p><table><tr><td>Widgets</td><td>70</td><td>%</td></tr></table></body></html>")
+
+
+def test_profile_extracts_annual_report_sections():
+    from stocksel import profile as P
+    s = P.extract(_filing_html(), "10-K")
+    assert s["business"].startswith("Item 1. Business") and "paragraph 79" in s["business"]
+    assert "LAST BUSINESS LINE" in s["business"] and "Demand" not in s["business"]
+    assert "widgets & service" in s["business"] and "HIDDEN" not in s["business"]
+    assert s["risks"].startswith("ITEM 1A") and "Properties" not in s["risks"]
+    assert "Widgets | 70 | %" in s["revenue"]
+    f = P.extract(_filing_html("20-F"), "20-F")
+    assert "paragraph 79" in f["business"] and "Demand" not in f["business"]
+    assert P.extract("<p>Item 1. Business</p><p>short</p><p>Item 1A. Risk</p>", "10-K")["business"] == ""
+
+
+def test_profile_fetch_and_report_payload(tmp_path, monkeypatch):
+    from stocksel import profile as P
+    from stocksel.sec_client import SecClient
+    client = SecClient("Test t@test.org", tmp_path / "cache")
+    calls = []
+
+    def sub(acc):
+        return {"filings": {"recent": {"form": ["10-Q", "10-K/A", "10-K"], "accessionNumber": ["1-1", "1-2", acc],
+                                       "reportDate": ["", "", "2026-01-31"], "primaryDocument": ["q.htm", "a.htm", "k.htm"]}}}
+    monkeypatch.setattr(client, "get_json", lambda url, *a, **k: sub("0001-26-000003"))
+    monkeypatch.setattr(client, "_fetch", lambda url, parse=None: calls.append(url) or _filing_html().encode())
+    monkeypatch.setattr(P, "yf_summary", lambda t, *a: None if t == "CCC" else f"{t} makes things.")
+    cand = pd.DataFrame({"cik": [1, 2, 3], "ticker": ["AAA", "BBB", "CCC"], "name": ["A", "B", "C"],
+                         "verdict": ["WATCH", "EXPENSIVE", "EXPENSIVE"]})
+    for _ in range(2):   # second run is served from the cache
+        P.fetch(client, tmp_path, cand, None, extra_tickers=["ccc"], log=lambda *a: None)
+    assert calls == [f"https://www.sec.gov/Archives/edgar/data/{c}/000126000003/k.htm" for c in (1, 3)]
+
+    zh = tmp_path / "zh"
+    zh.mkdir()
+    (zh / "AAA.json").write_text(json.dumps({"cik": 1, "accession": "old", "one_liner": "做零件"}), encoding="utf-8")
+    (zh / "bad.json").write_text("{", encoding="utf-8")
+    logs = []
+    p = P.for_report(tmp_path, cand["cik"], {"dir": str(zh)}, logs.append)
+    assert p["1"]["zh"]["one_liner"] == "做零件" and p["1"]["stale"] and p["1"]["en"] is None
+    assert p["2"]["zh"] is None and p["2"]["en"] == "BBB makes things." and not p["2"]["stale"]
+    assert p["3"]["en"] is None and p["3"]["filing"]["form"] == "10-K"
+    assert len(logs) == 1 and "bad.json" in logs[0]

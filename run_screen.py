@@ -7,6 +7,7 @@ Examples (Windows):
     py run_screen.py --no-market             # quality screen only
     py run_screen.py --offline               # reuse cached SEC data only
     py run_screen.py --report-only output/20261207   # rebuild report.html only
+    py run_screen.py --profiles output/20261207      # fetch company profiles, rebuild report.html
 """
 import argparse
 import sys
@@ -27,9 +28,23 @@ def main():
     ap.add_argument("--out", default="output")
     ap.add_argument("--report-only", metavar="DIR",
                     help="rebuild report.html from an existing output/YYYYMMDD folder, no screening")
+    ap.add_argument("--profiles", metavar="DIR",
+                    help="fetch company profiles for an existing output/YYYYMMDD folder and rebuild its "
+                         "report; add --tickers to also download those companies' annual reports")
     args = ap.parse_args()
 
     cfg = tomllib.loads(Path(args.config).read_text(encoding="utf-8"))
+    if args.profiles:
+        import pandas as pd
+        from stocksel import profile
+        from stocksel.report import build_report
+        from stocksel.sec_client import SecClient
+        out = Path(args.profiles)
+        client = SecClient(cfg["sec"]["user_agent"], cfg["sec"]["cache_dir"], offline=args.offline)
+        profile.fetch(client, out, pd.read_csv(out / "candidates.csv"), cfg.get("profile"),
+                      extra_tickers=(args.tickers or "").split(","))
+        build_report(out, cfg)
+        return
     if args.report_only:
         from stocksel.report import build_report
         build_report(Path(args.report_only), cfg)

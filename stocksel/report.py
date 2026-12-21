@@ -12,6 +12,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from . import profile as P
 from .fundamentals import quality_checks
 
 PLOTLY_CDN = "https://cdn.plot.ly/plotly-2.35.2.min.js"
@@ -103,6 +104,7 @@ def build_report(out, cfg: dict, log=print) -> Path:
                 "roic_floor": cfg["quality"]["roic_floor"]},
         "checks": checks,
         "candidates": _records(cand),
+        "profiles": P.for_report(out, cand["cik"], cfg.get("profile"), log),
         "history": {str(int(cik)): _records(g.drop(columns="cik").sort_values("year"))
                     for cik, g in hist.groupby("cik")},
     }
@@ -174,6 +176,17 @@ TEMPLATE = r"""<!DOCTYPE html>
   .ttm { margin-top:4px; color:var(--muted); }
   td.flag { color:#b3261e; font-weight:600; }
   .soon { color:#fff; background:#b3261e; border-radius:4px; padding:0 5px; font-size:12px; }
+  .prof { margin:12px 0 4px; padding:12px 14px; border:1px solid var(--line); border-radius:8px; background:#fafbfc; }
+  .prof .lead { font-size:15px; font-weight:600; margin-bottom:8px; }
+  .prof .cols { display:grid; grid-template-columns:repeat(auto-fit, minmax(300px, 1fr)); gap:10px 24px; }
+  .prof h4 { margin:0 0 3px; font-size:13px; color:var(--accent); }
+  .prof ul { margin:0; padding-left:18px; }
+  .prof .mixname { color:var(--muted); font-size:12px; margin-top:4px; }
+  .prof .mix { display:grid; grid-template-columns:minmax(90px, 40%) 1fr 48px; gap:8px; align-items:center; font-size:13px; }
+  .prof .mix i { display:block; height:8px; border-radius:4px; background:#9db6ea; }
+  .prof .mix span:last-child { text-align:right; }
+  .prof .src { margin-top:8px; color:var(--muted); font-size:12px; }
+  .prof .stale { color:#8a5a00; }
   .manual { margin:10px 0 0; padding-left:20px; color:var(--muted); }
   .empty { color:var(--muted); padding:30px; text-align:center; }
 </style>
@@ -447,6 +460,7 @@ function drawTable() {
       if (f === "flags") return r.n_red_flags ? `<td class="flag" title="${esc(r.red_flags)}">⚑ ${r.n_red_flags}</td>`
                                               : `<td class="nm" title="${esc(r.red_flags || "")}">${r.ttm_end ? "" : "–"}</td>`;
       const v = fmt(r[k], f);
+      if (k === "name") return `<td class="${cls}" title="${esc(v + (oneLiner(r.cik) ? "\n" + oneLiner(r.cik) : ""))}">${esc(v)}</td>`;
       return `<td class="${cls || ""}" title="${esc(v)}">${esc(v)}</td>`;
     }).join("") + "</tr>").join("");
   document.querySelectorAll("#tbl tbody tr").forEach(tr => tr.onclick = () => showDetail(+tr.dataset.cik, true));
@@ -461,6 +475,30 @@ function checkChip(r, c) {
   const thr = isNum(c.thr) ? fmt(c.thr, CHECK_FMT[c.col]) : c.thr;
   return `<span class="chip ${cls}" title="${esc(c.col)} ${c.op} ${thr}">${okv ? "✓" : "✗"} ${esc(c.label)}: ` +
          `${missing ? "缺数据" : fmt(v, CHECK_FMT[c.col])} <span class="nm">(${c.op} ${thr})</span></span>`;
+}
+
+// company profile: Chinese when written, otherwise the English summary
+const PROF = D.profiles || {};
+function oneLiner(cik) {
+  const p = PROF[String(cik)]; if (!p) return "";
+  return p.zh ? p.zh.one_liner : String(p.en || "").slice(0, 300);
+}
+function profileHtml(cik) {
+  const p = PROF[String(cik)]; if (!p) return "";
+  const link = (u, t) => /^https:\/\/www\.sec\.gov\//.test(u || "") ? `<a href="${esc(u)}" target="_blank" rel="noopener">${esc(t)}</a>` : esc(t);
+  const f = p.filing, latest = f ? link(f.url, `${f.form}（截至 ${f.period}）`) : "";
+  const z = p.zh;
+  if (!z) return `<div class="prof">${p.en ? `<div>${esc(p.en)}</div>` : ""}
+    <div class="src">${p.en ? "暂无中文简介，显示 Yahoo Finance 英文简介" : "暂无公司简介"}${latest ? " · 最新年报 " + latest : ""}</div></div>`;
+  const list = (h, xs) => xs && xs.length ? `<div><h4>${h}</h4><ul>${xs.map(x => `<li>${esc(x)}</li>`).join("")}</ul></div>` : "";
+  const mix = (z.revenue_mix || []).map(g => `<div class="mixname">${esc(g.name)}${g.period ? " · " + esc(g.period) : ""}</div>` +
+    g.items.map(x => `<div class="mix"><span>${esc(x.name)}</span><i style="width:${Math.max(0, Math.min(100, +x.pct || 0))}%"></i><span>${esc(x.pct)}%</span></div>`).join("")).join("");
+  return `<div class="prof"><div class="lead">${esc(z.one_liner)}</div><div class="cols">
+    ${list("产品与服务", z.products)}${list("怎样盈利", z.how_it_makes_money)}
+    ${mix ? `<div><h4>收入构成</h4>${mix}</div>` : ""}
+    ${list("客户与竞争", z.customers_competition)}${list("护城河线索（年报依据，非结论）", z.moat_clues)}${list("主要风险", z.risks)}</div>
+    <div class="src">来源：${link(z.source_url, `${z.form}（截至 ${z.period}）`)}，由 Claude 根据年报整理，决策前请核对原文` +
+    `${p.stale ? ` · <span class="stale">⚠ 简介已过期，已有新年报 ${latest}</span>` : ""}</div></div>`;
 }
 
 function showDetail(cik, scroll) {
@@ -483,6 +521,7 @@ function showDetail(cik, scroll) {
     <div class="ttm">${r.ttm_end ? `TTM 截至 ${esc(r.ttm_end)}：营收 ${fmt(r.rev_ttm, "bn$")} (${fmt(r.rev_ttm_yoy, "pct1")} yoy) · ` +
       `最新单季营收 ${fmt(r.rev_q, "bn$")} (${fmt(r.rev_q_yoy, "pct1")} yoy) · ` +
       `股东盈余 ${fmt(r.oe_ttm, "bn$")} (${fmt(r.oe_ttm_yoy, "pct1")} yoy) · 毛利率 ${fmt(r.gm_ttm, "pct1")}` : "没有季度数据（外国公司只有年报，或 10-Q 数据不全）"}</div>
+    ${profileHtml(cik)}
     <div class="chips">${D.checks.map(c => checkChip(r, c)).join("")}</div>
     <div class="row">
       <div id="dFin" class="plot sm"></div>

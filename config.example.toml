@@ -62,6 +62,11 @@ drawdown_fresh_days = 120            # ... needs numbers newer than this to keep
 [report]
 earnings_warn_days = 7               # flag companies reporting results within this many days
 
+[profile]                            # company profiles in the report (Chinese if written, else English)
+enabled = true
+summary_max_age_days = 90            # refresh the yfinance English summary after this many days
+filing_verdicts = ["BUY-ZONE", "VALUE-TRAP?", "CYCLICAL-PEAK?", "WATCH"]  # download these companies' annual reports
+
 [size]
 hunting_min = 3e8                    # small/mid "hunting ground": $0.3B – $10B
 hunting_max = 1e10

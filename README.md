@@ -13,6 +13,8 @@ py run_screen.py --tickers NVDA,KLAC  # 只看指定股票
 py run_screen.py --offline            # 只用本地 frames 缓存（公司信息和 companyfacts 仍会补抓缺的）
                                       # 新增 XBRL 科目（如 SBC、短期投资、分红）后要先跑一次不带 --offline 的
 py run_screen.py --report-only output/20261207   # 不重跑筛选，只重新生成 report.html
+py run_screen.py --profiles output/20261207      # 不重跑筛选，只补抓公司简介和年报原文，并重新生成 report.html
+                                      # 加 --tickers NVDA 可额外下载指定公司的年报
 py -m pytest tests -q                 # 离线测试（模拟数据）
 ```
 输出在 `output/YYYYMMDD/`：
@@ -34,6 +36,14 @@ py -m pytest tests -q                 # 离线测试（模拟数据）
 | 近期趋势（红旗） | 对候选公司读取 SEC companyfacts（每家一次请求，只缓存用到的科目），用 10-Q 算 TTM = 最新年初至今 + 上一财年 − 上年同期年初至今，再和一年前的 TTM 比。红旗：营收TTM同比下滑；营收TTM增速比假设增长低5个百分点以上（减速）；股东盈余TTM下滑超过10%；毛利率TTM比10年中位数低3个百分点以上。另外两条红旗：最新财务期末距今超过200天（数据陈旧，20-F 外国公司没有10-Q，"TTM"其实是上一份年报）；股价较52周高点跌超60%且最新数据超过120天。有红旗的 BUY-ZONE 降为 WATCH | `quarterly.py` |
 | 结论 | **BUY-ZONE**：base P/IV ≤ 0.7、bear P/IV ≤ 1.0，且盈余收益率高于国债。**VALUE-TRAP?**：够便宜，但历史在萎缩，要先搞清楚为什么便宜。**CYCLICAL-PEAK?**：只有用顶部盈利算才便宜（近3年利润率 > 10年中位数×1.25）。**WATCH**：隐含增长 ≤ 保守增长，或 base 便宜但 bear 不便宜。**EXPENSIVE**：其他情况 | |
 | 规模 | 3亿–100亿美元为主战场，大盘股单独列表 | |
+
+## 公司简介
+个股卡片里介绍公司做什么、卖什么、怎样盈利。有中文显示中文，没有就显示英文；鼠标停在表格的公司名上能看到一句话介绍。
+- **中文**：`profiles/<ticker>.json`，进 git，由 Claude 根据年报原文整理。按 `cik` 匹配；`accession` 和最新年报不一致时，报告标"简介已过期"。加完或改完用 `--report-only` 重新生成报告。
+- **英文**：yfinance 的公司简介，每次筛选自动抓取，缓存90天，存在 `output/YYYYMMDD/profiles_en.json`。
+- **年报原文**：非 EXPENSIVE 的候选公司会自动下载最新 10-K/20-F，提取业务、风险和收入拆分，存在 `cache/profile_sources/`，供写中文简介用。
+- JSON 字段：`cik, ticker, name, form, accession, period, source_url, one_liner, products[], how_it_makes_money[], revenue_mix[{name, period, items[{name, pct}]}], customers_competition[], moat_clues[], risks[]`
+- 代码在 `profile.py`；`--no-market` 时不抓取。
 
 ## 已知近似（看结果时要记住）
 - 维持性资本开支 ≈ min(资本开支, 折旧摊销)；营运资本变化通过3年平均来平滑。
